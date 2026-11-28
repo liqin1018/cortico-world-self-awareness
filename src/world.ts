@@ -21,7 +21,7 @@ import {
 import {
   ThoughtPool,
   THOUGHT_MODES,
-  REFLECT_THRESHOLD,
+  reviewTopicKey,
   density,
   loadBudget,
   nextGapMinutes,
@@ -36,10 +36,11 @@ import {
   type Thought,
   type ThoughtMode,
 } from './pool.ts';
-import { buildReflectMessages, callModel, thinkOnce, type ModelUsage, type ThinkContext } from './think.ts';
+import { buildReviewMessages, callModel, parseReview, thinkOnce, type ModelUsage, type ThinkContext } from './think.ts';
 import { ThoughtSite } from './site.ts';
 import { clip, dayKey, humanSpan, moodWord, timeOfDay } from './time.ts';
 import { appendUrge } from './urge.ts';
+import { growthRecords, readGrowthEdits, saveGrowthEdit, type GrowthCard } from './growth.ts';
 
 const TICK_MS = 60_000;
 /** 连续失败后别每 60 秒撞一次墙。 */
@@ -66,6 +67,7 @@ interface MemoryCoreState {
   location?: string;
   lastTalkAt?: string;
   lastUserAt?: string;
+  chatFollowUp?: { cursor: number; userAt: string; endedAt: string; topic: string };
 }
 
 /** 一条素材：卡片（你记下的）或原文（他说过的）。 */
@@ -75,16 +77,12 @@ interface Seed {
   text: string;
   from: 'card' | 'raw';
   keepCardId?: string;
+  cardId?: string;
 }
 
-interface CardLite {
-  id: string;
-  kind: string;
-  text: string;
+interface CardLite extends GrowthCard {
   weight?: number;
-  createdAt?: string;
   coldAt?: string;
-  status?: string;
   keepLongTerm?: boolean;
 }
 
@@ -117,6 +115,7 @@ export class SelfAwarenessWorld implements World {
       data: () => this.siteData(),
       probe: () => this.probe(),
       deleteThought: (id) => this.deleteThought(id),
+      editGrowth: (id, version, text) => this.editGrowth(id, version, text),
     });
     this.budget = loadBudget(this.dataDir);
     const last = this.pool.all().slice(-1)[0];
@@ -313,7 +312,7 @@ export class SelfAwarenessWorld implements World {
 
     // 对方安静下来了：把「想说话」写出去，交给记忆核心决定要不要开口。
     // 放在 due 之前——就算下一次思考还有三小时，这份冲动也该现在写。
-    this.maybeUrge(now);
+    this.maybeUrge(now, core);
 
     // 节奏：上一次定的时间没到就什么都不做（这是唯一等时间的地方）
     const due = this.budget.nextDueAt ? Date.parse(this.budget.nextDueAt) : 0;
@@ -331,19 +330,31 @@ export class SelfAwarenessWorld implements World {
       }
     }
 
-    const { mode, carry, carryAgeMin, carryDepth } = this.nextMode();
+    if (await this.reviewOvernight(now, endpoint, cfg)) return;
+
+    const { mode, carry, carryId, carryAgeMin, carryDepth } = this.nextMode();
     const seeds = this.pickSeeds(mode, now);
-    const note = this.latestNote(now);
     const loops = this.openLoops(now);
+    const firstUnread = loops[0]?.id !== this.budget.lastNoteId ? loops[0] : undefined;
     const ctx = this.buildContext(
       core,
       now,
       seeds,
       carry,
-      note?.text,
+      firstUnread?.note,
       carryAgeMin ? humanSpan(carryAgeMin * 60_000) : undefined,
       loops,
     );
+    const review = !firstUnread ? this.growth(false).find((record) => record.next && !record.hidden
+      && (record.steps[0].ts ?? '') > (this.budget.growthNoteThrough ?? '')
+      && record.reviewId !== this.budget.lastReviewNoteId) : undefined;
+    if (review) {
+      ctx.reviewNote = `${clip(review.title, 36)}：${review.next}`;
+      if (!ctx.growthContext) {
+        ctx.growthContext = { current: `${review.steps[0].ts?.slice(0, 10)} · ${clip(review.steps[0].text, 95)}`,
+          ...(review.steps[1] ? { earlier: `${review.steps[1].ts?.slice(0, 10)} · ${clip(review.steps[1].text, 95)}` } : {}) };
+      }
+    }
 
     const started = Date.now();
     const res = await thinkOnce(
@@ -377,13 +388,18 @@ export class SelfAwarenessWorld implements World {
     this.startupNote = null;
     // 她自己挑了哪条旧线，就接那条；没挑才按建议
     const picked = res.pickedLoop ? loops[res.pickedLoop - 1] : undefined;
-    const carried = Boolean(picked) || (Boolean(carry) && res.thought.mode === mode);
+    const carried = Boolean(picked) || (res.pickedLoop === undefined && Boolean(carryId) && res.thought.mode === mode);
+    const parentId = picked?.id ?? (carried ? carryId : undefined);
     const carryGap = picked ? picked.ageMin : carryAgeMin;
     const carryDeep = picked ? picked.depth + 1 : carryDepth;
+    const continuedNote = picked?.note ?? loops.find((loop) => loop.id === parentId)?.note;
     const keep = res.keep;
     const keepSeed = keep && !this.stopped && this.cfg().suggestMemoryKeep === true ? seeds[keep.number - 1] : undefined;
     const thought = this.pool.add({
       ...res.thought,
+      ts: new Date(now).toISOString(),
+      ...(res.thought.rest && !res.thought.nextNote && continuedNote ? { nextNote: continuedNote, nextIn: res.thought.nextIn ?? REST_DEFAULT_MINUTES } : {}),
+      ...(parentId ? { continuedFrom: parentId } : {}),
       ...(keep && keepSeed?.keepCardId ? { memoryKeep: {
         cardId: keepSeed.keepCardId,
         textHash: createHash('sha256').update(keepSeed.text).digest('hex'),
@@ -401,24 +417,22 @@ export class SelfAwarenessWorld implements World {
 
     this.budget.count += 1;
     this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
-    this.budget.pendingImportance += thought.importance;
     this.budget.lastThoughtAt = thought.ts;
 
     // 下次隔多久：她说「先搁着」就按她的长间隔，其余听她自己定的，没定才按密度算
-    const herNext = Number(res.thought.nextIn);
+    const herNext = Number(thought.nextIn);
     const gap = Number.isFinite(herNext) && herNext > 0
       ? herNext
       : thought.rest
         ? REST_DEFAULT_MINUTES
         : nextGapMinutes(density(thought), Number(cfg.minGapMin) || 25, Number(cfg.maxGapMin) || 90);
-    if (note) this.budget.lastNoteId = note.id;
+    if (firstUnread) this.budget.lastNoteId = firstUnread.id;
+    if (review && ctx.reviewNote) {
+      this.budget.growthNoteThrough = review.steps[0].ts;
+      this.budget.lastReviewNoteId = review.reviewId;
+    }
     this.budget.nextDueAt = new Date(Date.now() + Math.round(gap * 60_000)).toISOString();
     saveBudget(this.dataDir, this.budget);
-
-    // 想得够多了，往上抽象一层
-    if (this.budget.pendingImportance >= REFLECT_THRESHOLD) {
-      await this.reflect(endpoint, cfg);
-    }
 
     try {
       this.host?.log?.info?.('[self-awareness] 想了', {
@@ -434,15 +448,35 @@ export class SelfAwarenessWorld implements World {
     }
   }
 
-  /** 反思：把最近的碎想法收成一句自我认知。 */
-  private async reflect(
+  private async reviewOvernight(
+    now: number,
     endpoint: { baseUrl: string; model: string },
     cfg: SelfAwarenessConfig,
-  ): Promise<void> {
-    const recent = this.pool.recent(6).map((t) => clip(t.text, 90));
-    if (recent.length < 3) return;
+  ): Promise<boolean> {
+    if (this.budget.lastReviewAttemptDay === this.budget.day) return false;
+    const reflections = this.pool.reflections();
+    const through = reflections.findLast((reflection) => reflection.review)?.review?.through;
+    const cursor = (thought: { ts: string; id: string }) => `${thought.ts}/${thought.id}`;
+    const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
+    const after = through ? cursor(through) : reflections.findLast((reflection) => !reflection.review)?.ts ?? '';
+    const thoughts = this.pool.all();
+    const cutoff = now - 6 * 3_600_000;
+    const batch = thoughts.filter((thought) => (through ? cursor(thought) > after : thought.ts > after)
+      && Date.parse(thought.ts) <= cutoff && dayKey(Date.parse(thought.ts), this.tz()) < this.budget.day)
+      .sort((left, right) => compare(cursor(left), cursor(right))).slice(0, 16);
+    if (!batch.length) return false;
 
-    const last = this.pool.reflections().slice(-1)[0];
+    const byId = new Map(thoughts.map((thought) => [thought.id, thought]));
+    const material = (thought: Thought) => ({ id: thought.id, date: formatLocal(thought.ts, this.tz()).slice(0, 16), text: clip(thought.text, 140) });
+    const excluded = new Set(this.growth(false).filter((record) => record.hidden || record.correction).map((record) => record.reviewTopic));
+    const topics = this.pool.reviewTopics(reflections).filter(({ topic }) => !excluded.has(reviewTopicKey(topic))).slice(0, 8).map(({ topic, entries }) => {
+      const latest = entries[entries.length - 1];
+      return { topic, text: latest.text, sources: latest.sources.map((id) => material(byId.get(id)!)) };
+    });
+    this.budget.lastReviewAttemptDay = this.budget.day;
+    this.budget.count += 1;
+    this.budget.nextDueAt = new Date(now + Math.max(1, Number(cfg.minGapMin) || 25) * 60_000).toISOString();
+    saveBudget(this.dataDir, this.budget);
     const res = await callModel(
       {
         baseUrl: endpoint.baseUrl,
@@ -453,33 +487,25 @@ export class SelfAwarenessWorld implements World {
         temperature: 0.7,
         onUsage: (usage) => this.reportUsage(usage, endpoint.model),
       },
-      buildReflectMessages(recent, last?.text),
+      buildReviewMessages(batch.map(material), topics),
+      false,
     );
-    // 失败别清零：攒了这么久的重要度，一次网络抖动不该白扔
-    if (!res.ok || !res.text) {
-      this.lastError = `反思失败：${res.reason ?? '空返回'}`;
-      this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
-      saveBudget(this.dataDir, this.budget);
-      return;
-    }
-
-    const line = clip(res.text.replace(/^["「]|["」]$/g, ''), 120);
-    // 模型自己说「没有」就别硬记，这时候才算这笔账结清
-    if (!line || /^没有[。.]?$/.test(line)) {
-      this.budget.pendingImportance = 0;
-      this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
-      saveBudget(this.dataDir, this.budget);
-      return;
-    }
-    this.pool.addReflection(line, recent.length);
-    this.budget.pendingImportance = 0;
     this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
     saveBudget(this.dataDir, this.budget);
-    try {
-      this.host?.log?.info?.('[self-awareness] 反思', { from: recent.length, text: clip(line, 40) });
-    } catch {
-      // ignore
+    if (this.stopped) return true;
+    const entries = res.ok && res.text ? parseReview(res.text, new Set(batch.map((thought) => thought.id)),
+      new Map(topics.map((topic) => [reviewTopicKey(topic.topic), new Set(topic.sources.map(({ id }) => id))]))) : null;
+    if (!entries) {
+      this.lastError = `隔夜整理失败：${res.reason ?? '结果或来源不合格'}`;
+      return true;
     }
+    const available = new Set(this.pool.all().map((thought) => thought.id));
+    const last = batch[batch.length - 1];
+    this.pool.addReview(new Date(now).toISOString(), batch.length, {
+      through: { id: last.id, ts: last.ts }, entries: entries.filter((entry) => entry.sources.every((id) => available.has(id))),
+    });
+    this.lastError = '';
+    return true;
   }
 
   // ---- 素材 ----
@@ -495,7 +521,7 @@ export class SelfAwarenessWorld implements World {
    * 重要度 6 以上的想法。不调模型、不花钱——只是把已有的东西挪个地方。
    * 她说了「先搁着」的那段时间里不写：那是她自己要的安静。
    */
-  private maybeUrge(now: number): void {
+  private maybeUrge(now: number, core: MemoryCoreState | null): void {
     const cfg = this.cfg();
     if (cfg.urgeEnabled === false) return;
     const last = this.probeLastActivity(now);
@@ -509,6 +535,23 @@ export class SelfAwarenessWorld implements World {
     if (lastThought?.rest) {
       const restAge = now - (Date.parse(lastThought.ts) || 0);
       if (restAge >= 0 && restAge < 12 * 3_600_000) return;
+    }
+
+    const followUp = core?.chatFollowUp;
+    if (followUp && followUp.userAt === key && Number.isSafeInteger(followUp.cursor)
+      && typeof followUp.topic === 'string' && followUp.topic.trim()) {
+      const age = now - Date.parse(followUp.endedAt);
+      if (age >= 6 * 60_000 && age <= 20 * 60_000 && (core?.energy ?? 100) >= 22) {
+        appendUrge(this.dataDir, {
+          id: randomUUID().slice(0, 8), ts: new Date(now).toISOString(), type: 'chat-follow-up',
+          text: clip(followUp.topic, 80), importance: 6, quietMin: Math.round(quietMin), activityAt: key,
+          chatCursor: followUp.cursor, chatEndedAt: followUp.endedAt,
+        });
+        this.budget.lastUrgeAt = key;
+        saveBudget(this.dataDir, this.budget);
+        return;
+      }
+      if (age < 20 * 60_000) return;
     }
 
     const source = this.pool.recent(8).reverse().find((t) => {
@@ -525,6 +568,7 @@ export class SelfAwarenessWorld implements World {
       importance: source.importance,
       sourceId: source.id,
       quietMin: Math.round(quietMin),
+      activityAt: key,
     });
     this.budget.lastUrgeAt = key;
     saveBudget(this.dataDir, this.budget);
@@ -548,23 +592,6 @@ export class SelfAwarenessWorld implements World {
       this.lastActivityAt = 0;
     }
     return this.lastActivityAt;
-  }
-
-  /**
-   * 她上一条给自己留的话。超过 12 小时就不提了——她说「明早看看」，
-   * 现在都第二天晚上了，再提就是翻旧账。用过的记在 budget.lastNoteId，不重复递。
-   */
-  private latestNote(now: number): { id: string; text: string } | null {
-    const recent = this.pool.recent(12).reverse();
-    for (const t of recent) {
-      if (!t.nextNote) continue;
-      if (t.id === this.budget.lastNoteId) continue;
-      const at = Date.parse(t.ts) || 0;
-      // 便签能存多久，跟着她自己定的间隔走（以前硬 12 小时，"明早再看"会直接丢）
-      if (!at || now - at > noteTtlMs(t)) continue;
-      return { id: t.id, text: t.nextNote };
-    }
-    return null;
   }
 
   /** 记忆核心的 state.json。没装记忆核心就返回 null，不报错。 */
@@ -594,7 +621,7 @@ export class SelfAwarenessWorld implements World {
     return null;
   }
 
-  private cards(): CardLite[] {
+  private cards(includeRetired = false): CardLite[] {
     const dir = this.coreDir();
     if (!dir) return [];
     const file = join(dir, 'cards.jsonl');
@@ -611,13 +638,25 @@ export class SelfAwarenessWorld implements World {
       if (!s) continue;
       try {
         const c = JSON.parse(s) as CardLite;
-        if (typeof c?.id !== 'string' || typeof c.text !== 'string' || !c.text.trim() || c.status === 'retired') continue;
+        if (typeof c?.id !== 'string' || typeof c.text !== 'string' || !c.text.trim() || (!includeRetired && c.status === 'retired')) continue;
         out.push(c);
       } catch {
         // 坏行跳过
       }
     }
     return out;
+  }
+
+  private growth(withCards = true) {
+    return growthRecords(withCards ? this.cards(true) : [], this.pool, readGrowthEdits(this.dataDir));
+  }
+
+  private editGrowth(id: string, version: string, text: string | null): number {
+    const record = this.growth().find((candidate) => candidate.id === id && !candidate.hidden);
+    if (!record) return 404;
+    if (version !== record.version) return 409;
+    saveGrowthEdit(this.dataDir, { id, version, text });
+    return 204;
   }
 
   /** 挑几张卡当这次的引子：排除两周内用过的，偏向最近的和权重高的。 */
@@ -648,6 +687,7 @@ export class SelfAwarenessWorld implements World {
           ref: `c:${c.id.slice(0, 8)}`,
           text: c.text,
           from: 'card' as const,
+          cardId: c.id,
           keepCardId: suggestKeep && c.kind === 'episode' && c.keepLongTerm !== true && /^[\w-]{1,60}$/.test(c.id) ? c.id : undefined,
           score: ((Number(c.weight) || 0.5) * 0.5 + fresh * 0.5) * bias + Math.random() * 0.3,
         };
@@ -716,7 +756,7 @@ export class SelfAwarenessWorld implements World {
     carry?: string,
     lastNote?: string,
     carryAgo?: string,
-    loops?: { id: string; text: string; ageMin: number; depth: number }[],
+    loops?: ReturnType<SelfAwarenessWorld['openLoops']>,
   ): ThinkContext {
     const tz = this.tz();
     // 「11-15 23:30（深夜）」——只说时间她不知道那是深夜，会想出「下午出去走走」
@@ -726,36 +766,42 @@ export class SelfAwarenessWorld implements World {
     if (core?.location) bits.push(`在${core.location}`);
     if (typeof core?.energy === 'number') bits.push(`精力 ${Math.round(core.energy)}`);
     if (typeof core?.mood === 'number') bits.push(`心情${moodWord(core.mood)}`);
+    if (typeof core?.energy === 'number' && core.energy < 35) bits.push('可以放慢一点，想歇就先歇');
 
     const lastTalk = core?.lastTalkAt ?? core?.lastUserAt;
     const lastUser = lastTalk ? Date.parse(lastTalk) : 0;
     const silence = lastUser > 0 && lastUser <= now - 60_000 ? humanSpan(now - lastUser) : '';
 
-    const memories = seeds.map((c) => clip(c.text, 70));
-    // 没有引子的时候，给几条背景，别让她对着空气想
-    if (!memories.length) {
-      const recent = this.cards()
-        .sort((a, b) => (Date.parse(b.createdAt ?? '') || 0) - (Date.parse(a.createdAt ?? '') || 0))
-        .slice(0, 3);
-      for (const c of recent) memories.push(clip(c.text, 60));
-    }
+    const recent = seeds.length ? [] : this.cards()
+      .sort((left, right) => (Date.parse(right.createdAt ?? '') || 0) - (Date.parse(left.createdAt ?? '') || 0)).slice(0, 3);
+    const relatedIds = new Set([...recent.map(({ id }) => id), ...seeds.flatMap((seed) => seed.cardId ? [seed.cardId] : [])]);
+    const growth = relatedIds.size ? this.growth().filter((record) => relatedIds.has(record.steps[0].id)) : [];
+    const corrections = new Map(growth.filter((record) => !record.hidden && record.correction)
+      .map((record) => [record.steps[0].id, record.correction!]));
+    const memories = seeds.map((seed) => clip(corrections.get(seed.cardId ?? '') ?? seed.text, 70));
+    const linked = growth.find((record) => !record.hidden && (record.steps.length > 1 || record.correction));
+    const dated = (step: { ts?: string; text: string }) => `${step.ts ? formatLocal(step.ts, tz).slice(0, 10) + ' · ' : ''}${clip(step.text, 95)}`;
+    for (const card of recent) memories.push(clip(corrections.get(card.id) ?? card.text, 60));
 
-    const reflections = this.pool.reflections();
-    const keepCandidates = seeds.flatMap((seed, index) => seed.keepCardId ? [index + 1] : []);
+    const selfView = this.pool.reflections().findLast((reflection) => !reflection.review)?.text;
+    const keepCandidates = seeds.flatMap((seed, index) => seed.keepCardId && !corrections.has(seed.keepCardId) ? [index + 1] : []);
     return {
       now: bits.join('，'),
       silence,
       memories,
+      ...(linked ? { growthContext: { current: linked.correction ? '见主人更正' : dated(linked.steps[0]),
+        earlier: linked.steps[1] ? dated(linked.steps[1]) : undefined,
+        correction: linked.correction ? clip(linked.correction, 120) : undefined } } : {}),
       ...(keepCandidates.length ? { keepCandidates } : {}),
       recent: this.pool.recent(3).map((t) => clip(t.text, 60)),
       lastNote,
-      focus: carry ? clip(carry, 50) : seeds[0] ? clip(seeds[0].text, 50) : undefined,
+      focus: carry ? clip(carry, 50) : seeds[0] ? clip(corrections.get(seeds[0].cardId ?? '') ?? seeds[0].text, 50) : undefined,
       carry: Boolean(carry),
       carryAgo,
       loops: loops?.length
-        ? loops.map((l) => ({ text: clip(l.text, 60), ago: humanSpan(l.ageMin * 60_000) }))
+        ? loops.map((l) => ({ text: clip(l.text, 60), note: l.note, ago: humanSpan(l.ageMin * 60_000) }))
         : undefined,
-      selfView: reflections.length ? clip(reflections.slice(-1)[0].text, 80) : undefined,
+      selfView: selfView ? clip(selfView, 80) : undefined,
       persona: String(this.cfg().personaNote ?? '').trim() || undefined,
     };
   }
@@ -782,18 +828,24 @@ export class SelfAwarenessWorld implements World {
    * 手上还挂着的事：最近 12 条里留过话、还没过期的，最多三条。
    * 这些不是「待办」，是她自己说过「还想接着想」的线。
    */
-  private openLoops(now: number): { id: string; text: string; ageMin: number; depth: number }[] {
-    const out: { id: string; text: string; ageMin: number; depth: number }[] = [];
-    for (const t of this.pool.all().slice(-12).reverse()) {
-      if (!t.nextNote) continue;
+  private openLoops(now: number, includeWaiting = false): { id: string; text: string; note: string; ageMin: number; depth: number; ts: string; mode: ThoughtMode; nextIn?: number }[] {
+    const out: ReturnType<SelfAwarenessWorld['openLoops']> = [];
+    const recent = this.pool.recent(12).reverse();
+    const continuedIds = new Set(recent.map((thought) => thought.continuedFrom));
+    for (const t of recent) {
+      if (!t.nextNote || continuedIds.has(t.id)) continue;
       if ((Number(t.carryDepth) || 0) >= CARRY_MAX_DEPTH) continue;
       const at = Date.parse(t.ts) || 0;
-      if (!at || now - at > noteTtlMs(t)) continue;
+      const age = now - at;
+      const wait = (t.nextIn ?? (t.rest ? REST_DEFAULT_MINUTES : 0)) * 60_000;
+      if (!at || age < 0 || age > noteTtlMs(t) || (!includeWaiting && age < wait)) continue;
       out.push({
         id: t.id,
         text: t.text,
-        ageMin: Math.max(1, Math.round((now - at) / 60_000)),
+        note: t.nextNote,
+        ageMin: Math.max(1, Math.round(age / 60_000)),
         depth: Number(t.carryDepth) || 0,
+        ts: t.ts, mode: t.mode, nextIn: t.nextIn,
       });
       if (out.length >= 3) break;
     }
@@ -810,22 +862,26 @@ export class SelfAwarenessWorld implements World {
   private nextMode(rand: () => number = Math.random): {
     mode: ThoughtMode;
     carry?: string;
+    carryId?: string;
     carryAgeMin?: number;
     carryDepth?: number;
   } {
     const last = this.pool.recent(1)[0];
     const ageMin = last ? (Date.now() - (Date.parse(last.ts) || 0)) / 60_000 : Infinity;
     const depth = Number(last?.carryDepth) || 0;
-    const leftOpen = Boolean(last && (last.nextNote || last.rest));
+    const leftOpen = Boolean(last?.nextNote);
+    const wait = last?.nextIn ?? (last?.rest ? REST_DEFAULT_MINUTES : 0);
     const canCarry =
       Boolean(last)
       && depth < CARRY_MAX_DEPTH
-      && (ageMin <= CARRY_FRESH_MIN || (ageMin <= CARRY_MAX_AGE_MIN && leftOpen));
+      && ageMin >= wait && ageMin <= CARRY_MAX_AGE_MIN
+      && (leftOpen || (!last?.continuedFrom && !last?.rest && ageMin <= CARRY_FRESH_MIN));
 
     if (canCarry && rand() < (ageMin <= CARRY_FRESH_MIN ? 0.3 : 0.55)) {
       return {
         mode: 'reflect',
         carry: last!.text,
+        carryId: last!.id,
         carryAgeMin: Math.max(1, Math.round(ageMin)),
         carryDepth: depth + 1,
       };
@@ -876,6 +932,8 @@ export class SelfAwarenessWorld implements World {
   private siteData(): Record<string, unknown> {
     const cfg = this.cfg();
     const endpoint = resolveEndpoint(cfg);
+    const reflections = this.pool.reflections();
+    const sourceById = new Map(this.pool.all().map(({ id, ts, text }) => [id, { id, ts, text }]));
     return {
       enabled: Boolean(cfg.enabled),
       model: endpoint.model || null,
@@ -890,13 +948,8 @@ export class SelfAwarenessWorld implements World {
       // 给页面用的「当前那张便签」：过期的不算，免得侧栏挂着三天前的话
       note: (() => {
         // 便签有效期现在能到 36 小时，往回多看几条，别因为条数少就漏了它
-        for (const t of this.pool.recent(12).reverse()) {
-          if (!t.nextNote) continue;
-          const at = Date.parse(t.ts) || 0;
-          if (!at || Date.now() - at > noteTtlMs(t)) continue;
-          return { text: t.nextNote, in: t.nextIn ?? null, at: t.ts, mode: t.mode };
-        }
-        return null;
+        const t = this.openLoops(Date.now(), true)[0];
+        return t ? { text: t.note, in: t.nextIn ?? null, at: t.ts, mode: t.mode } : null;
       })(),
       totalThoughts: this.pool.all().length,
       thoughts: this.pool
@@ -921,11 +974,17 @@ export class SelfAwarenessWorld implements World {
           promptTokens: t.promptTokens ?? 0,
           outputTokens: t.outputTokens ?? 0,
         })),
-      reflections: this.pool
-        .reflections()
+      reflections: reflections.filter((reflection) => !reflection.review)
         .slice(-5)
         .reverse()
         .map((r) => ({ ts: r.ts, text: r.text, fromCount: r.fromCount })),
+      reviewTopics: this.pool.reviewTopics(reflections).map(({ topic, entries }) => ({
+        topic,
+        entries: [...entries].reverse().map(({ ts, text, next, sources }) => ({
+          ts, text, next, sources: sources.map((id) => sourceById.get(id)),
+        })),
+      })),
+      growth: this.growth().filter((record) => !record.hidden),
       error: this.lastError || this.startupNote,
     };
   }

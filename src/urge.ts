@@ -13,10 +13,13 @@ import { join } from 'node:path';
 export interface Urge {
   id: string;
   ts: string;
-  type: 'silence';
+  type: 'silence' | 'chat-follow-up';
   text: string;
   importance: number;
   sourceId?: string;
+  activityAt?: string;
+  chatCursor?: number;
+  chatEndedAt?: string;
   /** 写这条时，对方已经安静了多少分钟。 */
   quietMin: number;
 }
@@ -48,10 +51,13 @@ export function readUrges(dir: string, limit = 20): Urge[] {
       out.push({
         id: String(o.id ?? ''),
         ts: String(o.ts ?? ''),
-        type: 'silence',
+        type: o.type === 'chat-follow-up' ? 'chat-follow-up' : 'silence',
         text: o.text,
         importance: Number(o.importance) || 5,
         ...(o.sourceId ? { sourceId: String(o.sourceId) } : {}),
+        ...(typeof o.activityAt === 'string' ? { activityAt: o.activityAt } : {}),
+        ...(typeof o.chatCursor === 'number' ? { chatCursor: o.chatCursor } : {}),
+        ...(typeof o.chatEndedAt === 'string' ? { chatEndedAt: o.chatEndedAt } : {}),
         quietMin: Number(o.quietMin) || 0,
       });
     } catch {

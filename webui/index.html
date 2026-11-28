@@ -161,6 +161,15 @@ h1 { margin: 8px 0 5px; font-size: 30px; line-height: 1.2; font-weight: 500; let
 .reflections { margin-top: 20px; padding-top: 24px; border-top: 1px solid var(--line-soft); }
 .refl { margin-bottom: 10px; padding: 13px 15px; background: rgba(102, 227, 211, .06); border-left: 2px solid var(--cyan); border-radius: 0 7px 7px 0; }
 .refl .meta { margin-bottom: 5px; }
+.refl summary { cursor: pointer; padding: 6px 0; overflow-wrap: anywhere; }
+.refl li { margin-bottom: 7px; overflow-wrap: anywhere; }
+.growth { margin: 0 0 24px; }
+.growth .text { overflow-wrap: anywhere; }
+.growth button { min-height: 44px; margin: 4px 6px 4px 0; }
+.growth-form { flex-wrap: wrap; }
+.growth-form[hidden] { display: none; }
+.growth-form label { flex: 0 0 100%; }
+.growth-form textarea { display: block; width: 100%; margin: 8px 0; padding: 8px; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 footer { margin-top: 38px; color: var(--faint); font-size: 11px; }
 code { color: var(--muted); font: 11px var(--mono); }
 @media (max-width: 780px) {
@@ -275,6 +284,12 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
   <div id="err" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <div class="layout">
     <main id="main" tabindex="-1">
+      <section class="growth" aria-labelledby="growthTitle">
+        <div class="section-head"><h2 class="section-title" id="growthTitle">成长档案</h2></div>
+        <p>从已有的记忆卡和隔夜整理回看变化。纠正和移除只影响成长档案，不改动来源。</p>
+        <p id="growthStatus" role="status"></p>
+        <div id="growthList"></div>
+      </section>
       <div class="section-head"><h2 class="section-title">THOUGHT STREAM / 思绪流</h2><span class="section-count" id="sectionCount">0 EVENTS</span></div>
       <div class="filters" id="filters" role="tablist" aria-label="筛选思绪类型">
         <button class="filter active" id="filter-all" role="tab" aria-selected="true" aria-controls="list" tabindex="0" data-filter="all">全部</button>
@@ -292,6 +307,10 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
         <span><i style="background:var(--rose)"></i><b>综合</b>两件不相干的事找共同点</span>
       </div>
       <div id="list" role="tabpanel" aria-labelledby="filter-all" tabindex="0"><div class="empty">还没有想法。<br>她会在安静时留下下一条思绪，第一条通常要等几分钟。</div></div>
+      <section class="reflections" id="reviewWrap" hidden>
+        <div class="section-head"><h2 class="section-title">隔夜整理 / 她回头想过的事</h2></div>
+        <div id="reviewTopics"></div>
+      </section>
       <section class="reflections" id="reflWrap" hidden>
         <div class="section-head"><h2 class="section-title">SELF REVIEW / 她对自己的看法</h2></div>
         <div id="refl"></div>
@@ -328,6 +347,10 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
 const MODE_NAME = { reflect: '回看', wonder: '走神', plan: '打算', doubt: '琢磨', synthesize: '综合' };
 let allThoughts = [];
 let activeFilter = 'all';
+let reviewStamp = '';
+let growthStamp = '';
+const growthList = document.getElementById('growthList');
+const growthStatus = document.getElementById('growthStatus');
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' }[c]));
@@ -387,6 +410,102 @@ function renderThoughts() {
 }
 let TOKEN = '';
 
+function renderReviews(topics) {
+  const stamp = JSON.stringify(topics);
+  if (reviewStamp === stamp) return;
+  reviewStamp = stamp;
+  const list = document.getElementById('reviewTopics');
+  const open = new Set([...list.querySelectorAll('details[open]')].map((item) => item.dataset.topic));
+  document.getElementById('reviewWrap').hidden = !topics.length;
+  list.innerHTML = topics.map(({ topic, entries }) => `<details class="refl" data-topic="${esc(topic)}"${open.has(topic) ? ' open' : ''}>
+    <summary>${esc(topic)} · ${entries.length} 次整理</summary>
+    ${entries.map(({ ts, text, next, sources }) => `<article>
+      <div class="meta"><span>${esc(dateLabel(ts))} ${clock(ts)}</span></div>
+      <p class="text">${esc(text)}</p>${next ? `<p>还想接着想：${esc(next)}</p>` : ''}
+      <details><summary>来源 · ${sources.length} 条想法</summary><ul>${sources.map((source) => `<li>${esc(dateLabel(source.ts))} ${clock(source.ts)} · ${esc(source.text)}</li>`).join('')}</ul></details>
+    </article>`).join('')}
+  </details>`).join('');
+}
+function growthDate(iso) {
+  return dateObj(iso)?.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) || '日期未记录';
+}
+function renderGrowth(records) {
+  const stamp = JSON.stringify(records);
+  if (growthStamp === stamp || growthList.querySelector('form:not([hidden])')) return;
+  growthStamp = stamp;
+  const open = new Set([...growthList.querySelectorAll('details[open]')].map((item) => item.dataset.key));
+  growthList.innerHTML = Object.entries({ fish: '关于鱼', owner: '关于主人', shared: '共同经历' }).map(([section, title]) => {
+    const entries = records.filter((record) => record.section === section);
+    return `<details class="refl" data-key="${section}"${open.has(section) ? ' open' : ''}>
+      <summary>${title} · ${entries.length} 条</summary>
+      ${entries.length ? entries.map((record) => `<details class="refl" data-key="${esc(record.id)}" data-version="${esc(record.version)}"${open.has(record.id) ? ' open' : ''}>
+        <summary>${esc(record.correction || record.title)}</summary>
+        ${record.correction ? `<p><strong>主人更正：</strong>${esc(record.correction)}</p>` : ''}
+        ${record.steps.map((step, index) => `<article>
+          <div class="meta"><span>${index ? '过去版本' : record.correction ? '更正前的材料' : record.reviewTopic ? '最近一次整理' : '当前记忆卡'} · ${esc(growthDate(step.ts))}</span></div>
+          <p class="text">${esc(step.text)}</p>
+          ${step.sources ? `<details data-key="${esc(record.id + step.id)}"${open.has(record.id + step.id) ? ' open' : ''}><summary>来源 · ${step.sources.length} 条独处想法</summary><ul>${step.sources.map((source) => `<li>${esc(growthDate(source.ts))} · ${esc(source.text)}</li>`).join('')}</ul></details>` :
+            `<p class="meta">记忆卡 ${esc(step.id)}${step.cursor == null ? ' · 没有关联原话' : ` · 对话来源 #${esc(step.cursor)}（${esc(growthDate(step.sourceAt))}）`}</p>`}
+        </article>`).join('')}
+        ${record.next ? `<p>未完的线：${esc(record.next)}</p>` : ''}
+        <div class="probe"><button type="button" data-growth-action="edit">纠正</button><button type="button" data-growth-action="remove">移除</button></div>
+        <form class="growth-form probe" hidden><label>主人更正（最多 300 字）<textarea name="correction" required maxlength="300" rows="3">${esc(record.correction || record.steps[0].text.slice(0, 300))}</textarea></label>
+          <button type="submit">保存更正</button><button type="button" data-growth-action="cancel">取消</button></form>
+      </details>`).join('') : '<p>还没有可追溯的记录。</p>'}
+    </details>`;
+  }).join('');
+}
+
+async function writeGrowth(item, method, body) {
+  const params = new URLSearchParams({ id: item.dataset.key, version: item.dataset.version });
+  const response = await fetch(`/api/growth?${params}`, { method, headers: { 'x-sa-token': TOKEN }, body });
+  if (!response.ok) {
+    if (response.status === 409) throw new Error('档案已更新。请取消编辑并刷新后再试。');
+    throw new Error(response.status === 404 ? '这条档案已经不存在。' : '操作未保存，请重试。');
+  }
+  item.querySelector('form').hidden = true;
+  await load();
+  const entries = [...growthList.querySelectorAll('[data-version]')];
+  (entries.find((entry) => entry.dataset.key === item.dataset.key)?.querySelector('summary')
+    ?? growthList.querySelector(`[data-key="${item.closest('[data-key]:not([data-version])')?.dataset.key ?? ''}"] summary`))?.focus();
+  growthStatus.textContent = method === 'DELETE' ? '已从成长档案移除，原始来源未改动。' : '已保存主人更正。';
+}
+
+growthList.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-growth-action]');
+  if (!button) return;
+  const item = button.closest('[data-version]');
+  const form = item.querySelector('form');
+  if (button.dataset.growthAction === 'edit') {
+    const previous = growthList.querySelector('form:not([hidden])');
+    if (previous && previous !== form) {
+      growthStatus.textContent = '请先保存或取消上一条更正。';
+      previous.elements.correction.focus();
+      return;
+    }
+    form.hidden = false;
+    form.elements.correction.focus();
+  } else if (button.dataset.growthAction === 'cancel') {
+    form.reset();
+    form.hidden = true;
+    item.querySelector('[data-growth-action="edit"]').focus();
+  } else if (confirm('从成长档案移除这条记录？原来的记忆卡或想法不会被删除。')) {
+    button.disabled = true;
+    try { await writeGrowth(item, 'DELETE'); }
+    catch (error) { growthStatus.textContent = error.message; }
+    finally { button.disabled = false; }
+  }
+});
+growthList.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector('[type="submit"]');
+  button.disabled = true;
+  try { await writeGrowth(form.closest('[data-version]'), 'PUT', form.elements.correction.value); }
+  catch (error) { growthStatus.textContent = error.message; }
+  finally { button.disabled = false; }
+});
+
 function render(d) {
   TOKEN = d.writeToken || '';
   const status = statusInfo(d);
@@ -417,6 +536,8 @@ function render(d) {
     ? (d.nextDueAt ? `RESTING / 她说先搁着，${next} 再看` : 'RESTING / 她说到这儿了')
     : note?.in ? `NEXT / ${note.in} MINUTES LATER` : (d.nextDueAt ? `NEXT / ${next}` : 'WAITING / 等待下一次安排');
   const refl = d.reflections || [];
+  renderGrowth(d.growth || []);
+  renderReviews(d.reviewTopics || []);
   document.getElementById('reflWrap').hidden = !refl.length;
   document.getElementById('refl').innerHTML = refl.map((r) => `<div class="refl"><div class="meta"><span>${clock(r.ts)}</span><span>由 ${r.fromCount} 条想法收成</span></div><div class="text">${esc(r.text)}</div></div>`).join('');
   renderThoughts();

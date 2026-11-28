@@ -8,11 +8,12 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SELF_AWARENESS_DEFAULTS, resolveEndpoint, type SelfAwarenessConfig } from '../src/config.ts';
-import { density, nextGapMinutes, noteTtlMs, ThoughtPool, REFLECT_THRESHOLD } from '../src/pool.ts';
-import { parseThought, buildMessages } from '../src/think.ts';
+import { density, nextGapMinutes, noteTtlMs, ThoughtPool, type BudgetState } from '../src/pool.ts';
+import { parseReview, parseThought, buildMessages } from '../src/think.ts';
 import { readUrges } from '../src/urge.ts';
 import { SelfAwarenessWorld } from '../src/world.ts';
 import { ThoughtSite } from '../src/site.ts';
+import type { ThinkContext } from '../src/think.ts';
 
 let bad = 0;
 let total = 0;
@@ -75,7 +76,6 @@ function ok(cond: boolean, label: string): void {
 
   const reread = new ThoughtPool(dir).all();
   ok(reread.length === 2 && reread[1].mode === 'reflect', '14) 重新打开能读回来');
-  ok(REFLECT_THRESHOLD > 0, '15) 反思阈值存在');
 }
 
 /* 4) 端点解析：填了就听用户，没填用预设 */
@@ -291,7 +291,7 @@ await (async () => {
       json: async () => ({
         choices: [{
           message: {
-            content: `{"thought":"第${nth}条","importance":6,"next":{"in":300,"note":"留话${nth}"}}`,
+            content: `{"thought":"第${nth}条","importance":6,"pick":${nth > 1 ? 1 : 0},"next":{"in":300,"note":"留话${nth}"}}`,
           },
         }],
         usage: { prompt_tokens: 100, completion_tokens: 30 },
@@ -307,7 +307,14 @@ await (async () => {
   const gap1 = (Date.parse(String(internals.budget.nextDueAt)) - Date.now()) / 60_000;
   ok(gap1 > 290 && gap1 < 305, `39) 她说明天再看 → 间隔按她说的 300 分钟（实际 ${Math.round(gap1)}）`);
 
+  const pool = (world as unknown as { pool: ThoughtPool }).pool;
+  const matureLastNote = () => {
+    const latest = pool.recent(1)[0];
+    latest.ts = new Date(Date.now() - 301 * 60_000).toISOString();
+  };
+
   // 第二次：应该把上次那句原样递回去
+  matureLastNote();
   internals.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
   await internals.tick();
   const second = users[1] ?? '';
@@ -316,6 +323,7 @@ await (async () => {
   ok(Boolean(internals.budget.lastNoteId), '42) 记下已经递过哪条');
 
   // 第三次：同一条不重复递
+  matureLastNote();
   internals.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
   await internals.tick();
   const third = users[2] ?? '';
@@ -583,6 +591,50 @@ await (async () => {
   const line = JSON.parse(readFileSync(join(dir, 'thoughts.jsonl'), 'utf8').trim().split('\n').pop() ?? '{}');
   ok(line.carry === true && (line.carryGapMin ?? 0) > 290, `80) 她挑的那条线成为接续（${line.carryGapMin} 分钟前）`);
   await world.stop();
+  const restarted = new SelfAwarenessWorld({ cfg: SELF_AWARENESS_DEFAULTS, dataDir: root } as never);
+  const remaining = (restarted as unknown as { openLoops(at: number): unknown[] }).openLoops(Date.now());
+  ok(line.continuedFrom === 'loop1' && remaining.length === 0, '旧话题：收尾后重启也不会重新捡起原来的线');
+}
+
+{
+  const { world, root } = makeWorld({ enabled: true, siteEnabled: false });
+  const now = Date.now();
+  const userAt = new Date(now - 9 * 60_000).toISOString();
+  const endedAt = new Date(now - 7 * 60_000).toISOString();
+  const state = { energy: 50, mood: 75, chatFollowUp: { cursor: 21, userAt, endedAt, topic: '海边照片' } };
+  let activityAt = userAt;
+  const quietHost = { ...host(), store: { range: () => [{ ts: activityAt, senderKey: 'desktop-pet.chat' }] } };
+  await world.start(quietHost as never);
+  const internals = world as unknown as { maybeUrge(at: number, core: typeof state): void; lastActivityProbe: number };
+  internals.maybeUrge(now, state);
+  internals.maybeUrge(now + 1000, state);
+  const read = () => readUrges(join(root, 'self-awareness'));
+  const [urge] = read();
+  ok(read().length === 1 && urge.type === 'chat-follow-up' && urge.chatCursor === 21 && urge.activityAt === userAt,
+    '接话：不依赖旧想法，具体桌宠话头只排一次并绑定原回合');
+  activityAt = new Date(now - 8 * 60_000).toISOString();
+  internals.lastActivityProbe = 0;
+  internals.maybeUrge(now, state);
+  ok(read().length === 1, '接话：对方已开新话题，过期候选不再重排');
+  await world.stop();
+}
+
+{
+  const { root } = makeWorld({ enabled: true, siteEnabled: false });
+  const now = Date.now();
+  const dir = join(root, 'self-awareness');
+  mkdirSync(dir, { recursive: true });
+  const pool = new ThoughtPool(dir);
+  const parent = pool.add({ ts: new Date(now - 10 * 3_600_000).toISOString(), text: '昨晚想写点什么', importance: 5,
+    mode: 'wonder', seeds: [], nextNote: '明天再写', nextIn: 120 });
+  const waiting = pool.add({ ts: new Date(now - 60 * 60_000).toISOString(), text: '先留到明天', importance: 6,
+    mode: 'reflect', seeds: [], nextNote: parent.nextNote, rest: true, nextIn: 480, carryDepth: 1, continuedFrom: parent.id });
+  const restored = new SelfAwarenessWorld({ cfg: SELF_AWARENESS_DEFAULTS, dataDir: root } as never) as unknown as {
+    openLoops(at: number): { id: string }[];
+  };
+  ok(restored.openLoops(now).length === 0, '旧话题：搁置期间重启也不会提前翻出新旧两条');
+  ok(restored.openLoops(now + 8 * 3_600_000).map((loop) => loop.id).join(',') === waiting.id,
+    '旧话题：隔天恢复时，只接最新那一步');
 }
 
 /* 17) 删一条想法：文件真的少了，且留了备份与墓碑 */
@@ -774,51 +826,84 @@ await (async () => {
   }
 }
 
-/* 21) 反思失败：保留待反思重要度，也要记下已花的 token */
+/* 21) 隔夜整理 */
 {
-  const { world, root } = makeWorld({ enabled: true, dailyLimit: 20, siteEnabled: false });
-  const dir = join(root, 'self-awareness');
-  mkdirSync(dir, { recursive: true });
-  const old = new Date(Date.now() - 10 * 60_000).toISOString();
-  writeFileSync(join(dir, 'thoughts.jsonl'), [
-    JSON.stringify({ id: 'old1', ts: old, mode: 'wonder', text: '第一条旧想法', importance: 4, seeds: [] }),
-    JSON.stringify({ id: 'old2', ts: old, mode: 'wonder', text: '第二条旧想法', importance: 4, seeds: [] }),
-  ].join('\n') + '\n', 'utf8');
-  (world as unknown as { pool: { cache: unknown } }).pool.cache = null;
-
+  const cfg = { ...SELF_AWARENESS_DEFAULTS, enabled: true, probeOnStart: false, siteEnabled: false,
+    dailyLimit: 2, dailyTokenBudget: 500, provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', model: 'fake', apiKey: 'k' };
+  const { root } = makeWorld({});
+  const coreFile = join(root, 'memory-core', 'cards.jsonl');
+  const cardsBefore = readFileSync(coreFile, 'utf8');
+  const makeReviewWorld = () => new SelfAwarenessWorld({ cfg, timezone: 'Asia/Shanghai', dataDir: root } as never);
+  let world = makeReviewWorld();
+  const state = () => world as unknown as {
+    budget: BudgetState; pool: ThoughtPool; tick(): Promise<void>;
+    siteData(): { error: string | null; reviewTopics: { topic: string; entries: { sources: { text: string; ts: string }[] }[] }[] };
+  };
+  const realNow = Date.now;
   const realFetch = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    if (calls === 1) {
-      return {
-        ok: true,
-        json: async () => ({
-          choices: [{ message: { content: '{"thought":"今天又想了一遍","importance":5}' } }],
-          usage: { prompt_tokens: 100, completion_tokens: 20 },
-        }),
-      };
-    }
-    return { ok: false, status: 500, text: async () => 'reflection down' };
-  }) as never;
-
+  const add = (ts: string, text: string) => state().pool.add({ ts, text, mode: 'wonder', importance: 5, seeds: [] });
+  const before = add('2026-11-16T10:00:00.000Z', '那天我记得他说喜欢晚上散步。');
+  let reply: unknown = [{ topic: '散步', text: '我还记得那次散步的话。', sources: [before.id], next: '下次想想为什么记得这件事' }];
+  const requests: { content: string }[][] = [];
+  globalThis.fetch = (async (_url, init) => {
+    const { messages } = JSON.parse(String(init?.body));
+    requests.push(messages);
+    const content = messages[0].content.includes('隔天整理') ? reply : { thought: '这是一次正常思考', importance: 5 };
+    return Response.json({ choices: [{ message: { content: typeof content === 'string' ? content : JSON.stringify(content) } }],
+      usage: { prompt_tokens: 50, completion_tokens: 10 } });
+  }) as typeof fetch;
+  const tick = async (date: string) => {
+    Date.now = () => Date.parse(date);
+    state().budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await state().tick();
+  };
+  const ids = (index: number) => (JSON.parse(requests[index][1].content).新增想法 as { id: string }[]).map(({ id }) => id);
   try {
     await world.start(host() as never);
-    const state = world as unknown as {
-      budget: { pendingImportance: number; nextDueAt?: string; tokens: number };
-      tick(): Promise<void>;
-    };
-    state.budget.pendingImportance = 30;
-    state.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
-    await state.tick();
-    const snap = world.snapshot() as { error: string | null };
-    ok(calls === 2 && state.budget.tokens === 120, '反思失败：思考的 token 仍然记账');
-    ok(state.budget.pendingImportance >= 30, '反思失败：待反思重要度不清零');
-    ok(String(snap.error ?? '').includes('反思失败'), '反思失败：错误能显示出来');
+    await tick('2026-11-17T02:00:00Z');
+    ok(requests.length === 1 && ids(0).join() === before.id && state().budget.tokens === 60 && state().budget.count === 1,
+      '隔夜整理：只用新增想法，取代一次普通思考并记账');
+    await world.stop();
+    world = makeReviewWorld();
+    await world.start(host() as never);
+    await tick('2026-11-17T03:00:00Z');
+    await tick('2026-11-17T04:00:00Z');
+    ok(requests.length === 2 && requests[1][1].content.includes('下次想想为什么记得这件事'),
+      '隔夜整理：重启当天不再整理，下一轮收到续想，次数耗尽后停');
+    const after = add('2026-11-17T10:00:00.000Z', '后来我又记得他说不喜欢晚上散步。');
+    reply = [{ topic: '散 步', text: '16 日记得说喜欢，17 日记得说不喜欢，我不确定。', sources: [before.id, after.id] }];
+    await tick('2026-11-18T02:00:00Z');
+    const topics = state().siteData().reviewTopics;
+    ok(!ids(2).includes(before.id) && ids(2).includes(after.id) && topics.length === 1 && topics[0].entries.length === 2
+      && topics[0].entries[0].sources.map(({ ts }) => ts).join() === [before.ts, after.ts].join(),
+    '隔夜整理：旧材料不再当作新增，同话题续接，矛盾双方的来源与日期都保留');
+    const pending = add('2026-11-18T10:00:00.000Z', '下一批素材');
+    reply = [{ topic: '散步', text: '伪造来源', sources: [pending.id, 'invented'] }];
+    await tick('2026-11-19T02:00:00Z');
+    ok(state().pool.reflections().length === 2 && state().budget.tokens === 60 && Boolean(state().siteData().error),
+      '隔夜整理：伪造来源不写入、不推进进度，但仍记账');
+    state().budget.tokens = cfg.dailyTokenBudget;
+    await tick('2026-11-19T03:00:00Z');
+    ok(requests.length === 4, '隔夜整理：Token 用尽不发请求');
+    reply = '';
+    await tick('2026-11-20T02:00:00Z');
+    ok(requests.length === 5 && ids(4).includes(pending.id) && state().pool.reflections().length === 2,
+      '隔夜整理：次日重试上批，空回复不推进也不立即发第二次请求');
+    reply = [];
+    await tick('2026-11-21T02:00:00Z');
+    await tick('2026-11-22T02:00:00Z');
+    ok(state().pool.reflections().length === 3 && !requests[6][0].content.includes('隔天整理'),
+      '隔夜整理：明确无值得整理的内容时记录进度，次日不再读同一批');
+    state().pool.remove(before.id, () => {});
+    ok(state().siteData().reviewTopics.length === 0 && readFileSync(coreFile, 'utf8') === cardsBefore,
+      '隔夜整理：删除想法后不再展示关联整理，不改记忆核心的卡');
   } finally {
+    Date.now = realNow;
     globalThis.fetch = realFetch;
     await world.stop();
   }
+  ok(parseReview('[{"topic":"散步","text":"只有旧素材","sources":["old"]}]', new Set(['new']), new Map([['散步', new Set(['old'])]])) === null,
+    '隔夜整理：不能只用旧素材反复生成笔记');
 }
 
 /* 22) 宿主统计：思考与自检都上报，自检不占本地预算 */
@@ -950,6 +1035,71 @@ for (const { enabled, choice, expected } of [
     `保留建议：${String(enabled)}/${choice} 只有合法的经历编号能提交建议`);
   } finally {
     globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+{
+  const { root } = makeWorld({});
+  const cardFile = join(root, 'memory-core', 'cards.jsonl');
+  const old = { id: 'walk-old', kind: 'fact', text: '喜欢晚上散步', createdAt: '2026-11-01T10:00:00Z', status: 'retired',
+    retiredAt: '2026-11-12T10:00:00Z', src: { cursor: 14, ts: '2026-11-01T10:00:00Z' } };
+  const current = { id: 'walk-current', kind: 'fact', text: '更喜欢清早散步', createdAt: old.createdAt, updatedAt: old.retiredAt,
+    supersedes: [old.id], src: { cursor: 28, ts: old.retiredAt } };
+  const shared = { id: 'first-trip', kind: 'episode', text: '一起去过公园', createdAt: old.createdAt };
+  const fixture = [old, current, shared, { id: 'unrelated', kind: 'note', text: '临时配置信息' }];
+  const writeCards = () => writeFileSync(cardFile, fixture.map((card) => JSON.stringify(card)).join('\n'));
+  writeCards();
+  const cfg = { ...SELF_AWARENESS_DEFAULTS, siteEnabled: true, sitePort: 17842, probeOnStart: false, enabled: false };
+  const restart = () => new SelfAwarenessWorld({ dataDir: root, cfg } as never);
+  let world = restart();
+  const internals = () => world as unknown as { pool: ThoughtPool; site: ThoughtSite;
+    buildContext(core: null, now: number, seeds: { cardId: string; text: string }[]): ThinkContext };
+  const pool = internals().pool;
+  const source = pool.add({ text: '我还想看看公园的旧照片。', mode: 'reflect', seeds: [], importance: 5, ts: old.createdAt });
+  pool.addReview(old.retiredAt, 1, { through: { id: source.id, ts: source.ts },
+    entries: [{ topic: '公园', text: '我总会想起那张照片。', sources: [source.id], next: '下次回看那张照片' }] });
+  const snapshot = () => fetch(`${internals().site.origin}/api/data`, { headers: { connection: 'close' } }).then((response) => response.json());
+  const change = (record: { id: string; version: string }, token: string, body?: string) => fetch(
+    `${internals().site.origin}/api/growth?${new URLSearchParams({ id: record.id, version: record.version })}`,
+    { method: body === undefined ? 'DELETE' : 'PUT', headers: { 'x-sa-token': token, connection: 'close' }, body });
+  const context = (card = current) => internals().buildContext(null, Date.now(), [{ cardId: card.id, text: card.text }]);
+  try {
+    await world.start(host() as never);
+    const data = await snapshot();
+    const owner = data.growth.find(({ section }: { section: string }) => section === 'owner');
+    const fish = data.growth.find(({ section }: { section: string }) => section === 'fish');
+    ok(data.growth.length === 3 && owner.steps.map(({ id }: { id: string }) => id).join() === `${current.id},${old.id}`
+      && owner.steps[0].cursor === 28 && owner.steps[0].ts === old.retiredAt && fish.steps[0].sources[0].id === source.id,
+      '成长档案：三类来源可追踪，过去版本并列，临时卡不入档');
+    const history = context().growthContext;
+    ok(Boolean(history?.current.includes(current.text) && history.earlier?.includes(old.text)),
+      '成长档案：已有思考可以区分当前和过去，不需额外模型请求');
+    ok((await change(owner, 'wrong', '不应保存')).status === 403
+      && (await change(owner, data.writeToken, '   ')).status === 400
+      && (await change(owner, data.writeToken, '字'.repeat(1500))).status === 413
+      && (await change({ ...owner, version: '0'.repeat(64) }, data.writeToken, '过时的修改')).status === 409,
+      '成长档案：拒绝未授权、空值、超限及过时的更正');
+    const before = readFileSync(cardFile, 'utf8');
+    ok((await change(owner, data.writeToken, '更正：现在只在周末散步')).status === 204
+      && (await change(fish, data.writeToken)).status === 204
+      && readFileSync(cardFile, 'utf8') === before && pool.all().some(({ id }) => id === source.id),
+      '成长档案：更正与移除只写本地档案，不改记忆卡或想法');
+    await world.stop();
+    world = restart();
+    await world.start(host() as never);
+    const restored = await snapshot();
+    ok(restored.growth.length === 2 && restored.growth.some(({ correction }: { correction?: string }) => correction === '更正：现在只在周末散步')
+      && context().memories[0] === '更正：现在只在周末散步' && !context().growthContext?.current.includes(current.text),
+      '成长档案：重启后仍尊重更正与移除，不把更正前内容当现在');
+    const revision = { ...current, id: 'walk-new', text: '最近改为骑车', supersedes: [current.id], src: { cursor: 33, ts: '2026-11-20T10:00:00Z' } };
+    fixture[1] = { ...current, status: 'retired', retiredAt: revision.src.ts };
+    fixture.push(revision);
+    writeCards();
+    const updated = (await snapshot()).growth.find(({ section }: { section: string }) => section === 'owner');
+    ok(updated.id === owner.id && updated.steps.length === 3 && !updated.correction && context(revision).memories[0] === revision.text,
+      '成长档案：新修订沿用脉络，不把针对旧版的更正当成现在');
+  } finally {
     await world.stop();
   }
 }

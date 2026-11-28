@@ -18,7 +18,7 @@ export interface Thought {
   ts: string;
   mode: ThoughtMode;
   text: string;
-  /** 1-10。高到一定程度会触发「反思」——往上抽象一层。 */
+  /** 1-10。影响她下次想事的间隔。 */
   importance: number;
   /** 这次是拿哪些卡当引子想出来的（卡片 id 前 8 位），用来防止反复嚼同一件事。 */
   seeds: string[];
@@ -31,6 +31,7 @@ export interface Thought {
   carryGapMin?: number;
   /** 同一条线已经接了几跳。到上限就强制换题，防止反茭。 */
   carryDepth?: number;
+  continuedFrom?: string;
   /** 她自己定的下次间隔（分钟）。没写就按密度算。 */
   nextIn?: number;
   /** 她给自己留的话：「明早再看看那个帖子」。下次会原样递回去。 */
@@ -48,6 +49,14 @@ export interface Reflection {
   ts: string;
   text: string;
   fromCount: number;
+  review?: { through: { ts: string; id: string }; entries: ReviewEntry[] };
+}
+
+export interface ReviewEntry {
+  topic: string;
+  text: string;
+  sources: string[];
+  next?: string;
 }
 
 function ensureDir(dir: string): void {
@@ -115,6 +124,7 @@ export class ThoughtPool {
       ...(t.carry ? { carry: true } : {}),
       ...(typeof t.carryGapMin === 'number' ? { carryGapMin: t.carryGapMin } : {}),
       ...(typeof t.carryDepth === 'number' ? { carryDepth: t.carryDepth } : {}),
+      ...(t.continuedFrom ? { continuedFrom: t.continuedFrom } : {}),
       ...(t.nextIn ? { nextIn: t.nextIn } : {}),
       ...(t.nextNote ? { nextNote: t.nextNote } : {}),
       ...(t.rest ? { rest: true } : {}),
@@ -154,16 +164,32 @@ export class ThoughtPool {
     return readJsonl<Reflection>(this.reflectionFile);
   }
 
-  addReflection(text: string, fromCount: number): Reflection {
+  addReview(ts: string, fromCount: number, review: NonNullable<Reflection['review']>): void {
     const r: Reflection = {
       id: randomUUID().slice(0, 8),
-      ts: new Date().toISOString(),
-      text,
+      ts,
+      text: '',
       fromCount,
+      review,
     };
     ensureDir(this.dir);
     appendFileSync(this.reflectionFile, `${JSON.stringify(r)}\n`, 'utf8');
-    return r;
+  }
+
+  reviewTopics(reflections = this.reflections()) {
+    const thoughtIds = new Set(this.all().map((thought) => thought.id));
+    const topics = new Map<string, { topic: string; entries: (ReviewEntry & { ts: string; reviewId: string })[] }>();
+    for (const reflection of reflections) {
+      for (const entry of reflection.review?.entries ?? []) {
+        if (!entry.sources.every((id) => thoughtIds.has(id))) continue;
+        const key = reviewTopicKey(entry.topic);
+        const group = topics.get(key) ?? { topic: entry.topic, entries: [] };
+        group.entries.push({ ...entry, ts: reflection.ts, reviewId: reflection.id });
+        topics.delete(key);
+        topics.set(key, group);
+      }
+    }
+    return [...topics.values()].reverse();
   }
 
   /** 最近这些 seed 用过没有（防止两周内反复拿同一张卡当引子）。 */
@@ -264,14 +290,17 @@ export const CARRY_FRESH_MIN = 120;
 export const CARRY_MAX_AGE_MIN = 1200;
 export const CARRY_MAX_DEPTH = 2;
 
-/** 累计重要度到这条线就该往上抽象一层了（写一条 reflection）。 */
-export const REFLECT_THRESHOLD = 24;
+export function reviewTopicKey(topic: string): string {
+  return topic.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+}
 
 export interface BudgetState {
   day: string;
   count: number;
   tokens: number;
-  pendingImportance: number;
+  lastReviewAttemptDay?: string;
+  lastReviewNoteId?: string;
+  growthNoteThrough?: string;
   lastThoughtAt?: string;
   nextDueAt?: string;
   /** 她留的那句话已经递过一次了，别重复递。 */
@@ -284,27 +313,31 @@ const BUDGET_FILE = 'state.json';
 
 export function loadBudget(dir: string): BudgetState {
   const file = join(dir, BUDGET_FILE);
-  if (!existsSync(file)) return { day: '', count: 0, tokens: 0, pendingImportance: 0 };
+  if (!existsSync(file)) return { day: '', count: 0, tokens: 0 };
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<BudgetState>;
     return {
       day: String(raw.day ?? ''),
       count: Number(raw.count) || 0,
       tokens: Number(raw.tokens) || 0,
-      pendingImportance: Number(raw.pendingImportance) || 0,
+      ...(typeof raw.lastReviewAttemptDay === 'string' ? { lastReviewAttemptDay: raw.lastReviewAttemptDay } : {}),
+      ...(typeof raw.lastReviewNoteId === 'string' ? { lastReviewNoteId: raw.lastReviewNoteId } : {}),
+      ...(typeof raw.growthNoteThrough === 'string' ? { growthNoteThrough: raw.growthNoteThrough } : {}),
       ...(raw.lastThoughtAt ? { lastThoughtAt: String(raw.lastThoughtAt) } : {}),
       ...(raw.nextDueAt ? { nextDueAt: String(raw.nextDueAt) } : {}),
       ...(raw.lastNoteId ? { lastNoteId: String(raw.lastNoteId) } : {}),
       ...(raw.lastUrgeAt ? { lastUrgeAt: String(raw.lastUrgeAt) } : {}),
     };
   } catch {
-    return { day: '', count: 0, tokens: 0, pendingImportance: 0 };
+    return { day: '', count: 0, tokens: 0 };
   }
 }
 
 export function saveBudget(dir: string, state: BudgetState): void {
   ensureDir(dir);
-  writeFileSync(join(dir, BUDGET_FILE), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const file = join(dir, BUDGET_FILE);
+  writeFileSync(`${file}.tmp`, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  renameSync(`${file}.tmp`, file);
 }
 
 /** 跨天清零。返回是不是新的一天。 */

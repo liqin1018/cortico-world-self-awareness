@@ -24,6 +24,7 @@ export interface SiteHooks {
   data(): unknown;
   /** 删一条想法。返回是否真的删掉了。 */
   deleteThought?(id: string): boolean;
+  editGrowth?(id: string, version: string, text: string | null): number;
   /** 手点「测接口」时调。不写文件、不占额度。 */
   probe?(): Promise<ProbeResult>;
 }
@@ -68,12 +69,10 @@ export class ThoughtSite {
   private tryListen(port: number): Promise<boolean> {
     return new Promise((resolve) => {
       const server = createServer((req, rsp) => {
-        try {
-          this.handle(req, rsp);
-        } catch {
+        void this.handle(req, rsp).catch(() => {
           if (rsp.headersSent) rsp.destroy();
           else rsp.writeHead(500).end('internal server error');
-        }
+        });
       });
       const onError = () => {
         server.removeListener('listening', onListening);
@@ -103,7 +102,7 @@ export class ThoughtSite {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
-  private handle(req: IncomingMessage, rsp: ServerResponse): void {
+  private async handle(req: IncomingMessage, rsp: ServerResponse): Promise<void> {
     // 只许本机访问：Host 头不是 127.0.0.1/localhost 的一律拒掉（防 DNS rebinding）
     const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
     if (host !== HOST && host !== 'localhost') {
@@ -149,6 +148,43 @@ export class ThoughtSite {
           rsp.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           rsp.end(JSON.stringify({ ok: false, ms: 0, error: error instanceof Error ? error.message : String(error) }));
         });
+      return;
+    }
+    if (url.pathname === '/api/growth') {
+      if (req.method !== 'PUT' && req.method !== 'DELETE') {
+        rsp.writeHead(405, { allow: 'PUT, DELETE' }).end();
+        return;
+      }
+      if (req.headers['x-sa-token'] !== this.token) {
+        rsp.writeHead(403).end();
+        return;
+      }
+      const id = url.searchParams.get('id') ?? '';
+      const version = url.searchParams.get('version') ?? '';
+      if (!/^[a-f0-9]{64}$/.test(id) || !/^[a-f0-9]{64}$/.test(version)) {
+        rsp.writeHead(400).end();
+        return;
+      }
+      let text: string | null = null;
+      if (req.method === 'PUT') {
+        let bytes = 0;
+        const chunks: Buffer[] = [];
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          bytes += chunk.length;
+          if (bytes > 4096) {
+            rsp.writeHead(413).end();
+            req.resume();
+            return;
+          }
+          chunks.push(chunk);
+        }
+        text = Buffer.concat(chunks).toString('utf8').trim();
+        if (!text || text.length > 300) {
+          rsp.writeHead(400).end();
+          return;
+        }
+      }
+      rsp.writeHead(this.hooks.editGrowth?.(id, version, text) ?? 501, { 'cache-control': 'no-store' }).end();
       return;
     }
     if (url.pathname === '/api/thought' && req.method === 'DELETE') {

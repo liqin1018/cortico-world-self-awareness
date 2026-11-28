@@ -180,7 +180,7 @@ const RAW_GROUP: ConfigGroup = {
       'worlds.self-awareness.urgeEnabled': {
         type: 'boolean',
         title: '对方安静下来时，会想说一句',
-        description: '你停下不说话几分钟后，如果她正好在惦记一件事，就把「想说」写进本地记录，由记忆核心决定要不要替她开口。'
+        description: '桌宠聊天留下话头，或她独处时正好惦记着一件事，安静几分钟后她可以记录一次开口的念头，由记忆核心按你的设置处理。'
           + '插件本身仍然不发消息；关掉她就只是安静地想。',
         default: true,
       },
