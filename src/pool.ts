@@ -22,6 +22,7 @@ export interface Thought {
   importance: number;
   /** 这次是拿哪些卡当引子想出来的（卡片 id 前 8 位），用来防止反复嚼同一件事。 */
   seeds: string[];
+  memoryKeep?: { cardId: string; textHash: string; reason: string };
   promptTokens?: number;
   outputTokens?: number;
   /** 这条是接着上一条想下去的，不是新起一件 */
@@ -108,6 +109,7 @@ export class ThoughtPool {
       text: t.text,
       importance: clampImportance(t.importance),
       seeds: t.seeds ?? [],
+      ...(t.memoryKeep ? { memoryKeep: t.memoryKeep } : {}),
       ...(t.promptTokens ? { promptTokens: t.promptTokens } : {}),
       ...(t.outputTokens ? { outputTokens: t.outputTokens } : {}),
       ...(t.carry ? { carry: true } : {}),
@@ -133,19 +135,16 @@ export class ThoughtPool {
    * 不能直接截断原文件，写到一半断电就全没了。
    * 返回被删的那条；没找到就是 null。
    */
-  remove(id: string): Thought | null {
+  remove(id: string, beforeReplace: () => void): Thought | null {
     const all = this.all();
     const hit = all.find((t) => t.id === id);
     if (!hit) return null;
     const next = all.filter((t) => t.id !== id);
     ensureDir(this.dir);
-    try {
-      copyFileSync(this.file, `${this.file}.bak`);
-    } catch {
-      return null; // 备份没成就不删
-    }
+    copyFileSync(this.file, `${this.file}.bak`);
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, next.map((t) => JSON.stringify(t)).join('\n') + (next.length ? '\n' : ''), 'utf8');
+    beforeReplace();
     renameSync(tmp, this.file);
     this.cache = next;
     return hit;

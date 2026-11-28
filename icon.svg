@@ -1,8 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="自我意识">
-  <rect width="64" height="64" rx="14" fill="#EEEDFE"/>
-  <circle cx="32" cy="32" r="15" fill="none" stroke="#534AB7" stroke-width="2.4"/>
-  <circle cx="32" cy="32" r="5.5" fill="#534AB7"/>
-  <circle cx="32" cy="12" r="2.6" fill="#7F77DD"/>
-  <circle cx="49" cy="41" r="2.2" fill="#7F77DD"/>
-  <circle cx="15" cy="41" r="2.2" fill="#7F77DD"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="自我意识">
+  <defs>
+    <radialGradient id="bg" cx="36%" cy="24%" r="100%">
+      <stop offset="0" stop-color="#2a2860"/>
+      <stop offset=".55" stop-color="#141632"/>
+      <stop offset="1" stop-color="#090b1a"/>
+    </radialGradient>
+    <linearGradient id="page" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8d83ff"/>
+      <stop offset="1" stop-color="#5b51d6"/>
+    </linearGradient>
+    <linearGradient id="page2" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b6adff"/>
+      <stop offset="1" stop-color="#7569ee"/>
+    </linearGradient>
+    <radialGradient id="thought" cx="38%" cy="34%" r="70%">
+      <stop offset="0" stop-color="#fff8df"/>
+      <stop offset=".45" stop-color="#ffd58e"/>
+      <stop offset="1" stop-color="#ffb45e" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow"><feGaussianBlur stdDeviation="6"/></filter>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="253" height="253" rx="56.5" fill="none" stroke="#4d4a88" stroke-width="3"/>
+  <circle cx="170" cy="72" r="34" fill="#ffc66d" opacity=".13" filter="url(#glow)"/>
+  <g transform="rotate(-7 128 132)">
+    <path d="M45 99 C76 87 104 91 126 108 L126 183 C103 166 75 162 45 174 Z" fill="url(#page)" opacity=".92"/>
+    <path d="M211 99 C180 87 152 91 130 108 L130 183 C153 166 181 162 211 174 Z" fill="url(#page2)" opacity=".96"/>
+    <path d="M128 105 L128 185" stroke="#d9d5ff" stroke-width="3" stroke-linecap="round" opacity=".75"/>
+    <g stroke="#d9d5ff" stroke-linecap="round" opacity=".34">
+      <path d="M65 118 C86 112 104 117 115 127" stroke-width="3"/>
+      <path d="M65 134 C86 128 104 133 115 143" stroke-width="3"/>
+      <path d="M65 150 C82 145 97 148 108 156" stroke-width="3"/>
+      <path d="M141 127 C152 117 170 112 191 118" stroke-width="3"/>
+      <path d="M141 143 C152 133 170 128 191 134" stroke-width="3"/>
+    </g>
+  </g>
+  <circle cx="171" cy="68" r="22" fill="url(#thought)" filter="url(#glow)"/>
+  <circle cx="171" cy="68" r="10" fill="url(#thought)"/>
+  <circle cx="168" cy="65" r="3" fill="#fffdf2" opacity=".95"/>
+  <path d="M166 83 C159 93 152 101 143 108" fill="none" stroke="#ffd58e" stroke-width="2.2" stroke-linecap="round" opacity=".5" stroke-dasharray="2 7"/>
 </svg>

@@ -26,6 +26,7 @@ export interface SelfAwarenessConfig {
   personaNote: string;
   /** 对方安静下来时，写一条「想说话」的冲动，交给记忆核心决定要不要开口。 */
   urgeEnabled: boolean;
+  suggestMemoryKeep: boolean;
   /** 启动时 ping 一次接口，配完立刻知道对不对 */
   probeOnStart: boolean;
   /** 本地时间线页面 */
@@ -59,6 +60,7 @@ export const SELF_AWARENESS_DEFAULTS: SelfAwarenessConfig = {
   temperature: 0.95,
   personaNote: '',
   urgeEnabled: true,
+  suggestMemoryKeep: false,
   probeOnStart: true,
   siteEnabled: true,
   sitePort: 7802,
@@ -182,6 +184,13 @@ const RAW_GROUP: ConfigGroup = {
           + '插件本身仍然不发消息；关掉她就只是安静地想。',
         default: true,
       },
+      'worlds.self-awareness.suggestMemoryKeep': {
+        type: 'boolean',
+        title: '独处时自己保留重要记忆',
+        description: '仅从本轮已有的经历素材里挑一张，直接标成长期保留，不再等你确认，不增加模型请求。只改保留标记，不删卡、不改权重。',
+        default: false,
+        'x-hot': true,
+      },
       'worlds.self-awareness.probeOnStart': {
         type: 'boolean',
         title: '启动时测一次接口',
@@ -228,6 +237,7 @@ const SETTINGS_ORDER = [
   'worlds.self-awareness.maxOutputTokens',
   'worlds.self-awareness.temperature',
   'worlds.self-awareness.personaNote',
+  'worlds.self-awareness.suggestMemoryKeep',
   'worlds.self-awareness.probeOnStart',
   'worlds.self-awareness.siteEnabled',
   'worlds.self-awareness.sitePort',

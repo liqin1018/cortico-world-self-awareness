@@ -7,7 +7,7 @@
  *  3) 每一次思考都要记 token，超预算就停到明天 —— 花的是用户自己的钱。
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { formatLocal } from './time.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
@@ -36,7 +36,7 @@ import {
   type Thought,
   type ThoughtMode,
 } from './pool.ts';
-import { buildReflectMessages, callModel, thinkOnce, type ThinkContext } from './think.ts';
+import { buildReflectMessages, callModel, thinkOnce, type ModelUsage, type ThinkContext } from './think.ts';
 import { ThoughtSite } from './site.ts';
 import { clip, dayKey, humanSpan, moodWord, timeOfDay } from './time.ts';
 import { appendUrge } from './urge.ts';
@@ -64,6 +64,7 @@ interface MemoryCoreState {
   sleeping?: boolean;
   activity?: string;
   location?: string;
+  lastTalkAt?: string;
   lastUserAt?: string;
 }
 
@@ -73,6 +74,7 @@ interface Seed {
   ref: string;
   text: string;
   from: 'card' | 'raw';
+  keepCardId?: string;
 }
 
 interface CardLite {
@@ -83,6 +85,7 @@ interface CardLite {
   createdAt?: string;
   coldAt?: string;
   status?: string;
+  keepLongTerm?: boolean;
 }
 
 export class SelfAwarenessWorld implements World {
@@ -99,6 +102,7 @@ export class SelfAwarenessWorld implements World {
   private ticking = false;
   private fails = 0;
   private lastError = '';
+  private startupNote: string | null = null;
   private modeCursor = 0;
   private lastActivityProbe = 0;
   private lastActivityAt = 0;
@@ -140,7 +144,7 @@ export class SelfAwarenessWorld implements World {
     const core = this.readCoreState();
     // 睡着不是错误，但也别显示成「在跑」——不然分不清她是睡了还是挂了
     const dozing = Boolean(cfg.sleepSilent && core?.sleeping);
-    const bad = this.lastError ?? this.startupNote;
+    const bad = this.lastError || this.startupNote;
     const state: 'online' | 'loading' | 'error' | 'offline' = bad
       ? 'error'
       : dozing
@@ -176,6 +180,24 @@ export class SelfAwarenessWorld implements World {
     return { ...SELF_AWARENESS_DEFAULTS, ...((this.ctx.cfg ?? {}) as SelfAwarenessConfig) };
   }
 
+  /** 把每一次供应商响应的用量交给宿主；本地预算由调用方单独记账。 */
+  private reportUsage(usage: ModelUsage, model: string): void {
+    try {
+      this.host?.reportUsage?.(
+        {
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.outputTokens,
+          cacheHitTokens: usage.cacheHitTokens,
+          cacheMissTokens: usage.cacheMissTokens,
+          ...(usage.reasoningTokens ? { reasoningTokens: usage.reasoningTokens } : {}),
+        },
+        { model },
+      );
+    } catch {
+      // 宿主统计失败不影响思考
+    }
+  }
+
   private tz(): string {
     return this.ctx.timezone || 'Asia/Shanghai';
   }
@@ -183,6 +205,7 @@ export class SelfAwarenessWorld implements World {
   async start(host: WorldHost): Promise<void> {
     this.host = host;
     this.stopped = false;
+    this.startupNote = null;
     const cfg = this.cfg();
     try {
       host.log?.info?.('[self-awareness] 启动', {
@@ -333,6 +356,7 @@ export class SelfAwarenessWorld implements World {
         // 保底 600：推理模型的 reasoning 也算在 max_tokens 里，给 220 会把正文挤没
         maxTokens: Math.max(600, Number(cfg.maxOutputTokens) || 220),
         temperature: Number(cfg.temperature) || 0.95,
+        onUsage: (usage) => this.reportUsage(usage, endpoint.model),
       },
       seeds.map((c) => c.ref),
     );
@@ -341,6 +365,8 @@ export class SelfAwarenessWorld implements World {
       this.fails += 1;
       this.lastError = res.reason ?? '调用失败';
       const wait = this.fails >= 3 ? FAIL_HARD_MS : FAIL_COOLDOWN_MS;
+      // 失败也可能已经花掉了 token，预算要记上
+      this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
       this.budget.nextDueAt = new Date(Date.now() + wait).toISOString();
       saveBudget(this.dataDir, this.budget);
       return;
@@ -348,13 +374,21 @@ export class SelfAwarenessWorld implements World {
 
     this.fails = 0;
     this.lastError = '';
+    this.startupNote = null;
     // 她自己挑了哪条旧线，就接那条；没挑才按建议
     const picked = res.pickedLoop ? loops[res.pickedLoop - 1] : undefined;
     const carried = Boolean(picked) || (Boolean(carry) && res.thought.mode === mode);
     const carryGap = picked ? picked.ageMin : carryAgeMin;
     const carryDeep = picked ? picked.depth + 1 : carryDepth;
+    const keep = res.keep;
+    const keepSeed = keep && !this.stopped && this.cfg().suggestMemoryKeep === true ? seeds[keep.number - 1] : undefined;
     const thought = this.pool.add({
       ...res.thought,
+      ...(keep && keepSeed?.keepCardId ? { memoryKeep: {
+        cardId: keepSeed.keepCardId,
+        textHash: createHash('sha256').update(keepSeed.text).digest('hex'),
+        reason: keep.reason,
+      } } : {}),
       carry: carried,
       ...(carried && carryGap ? { carryGapMin: carryGap } : {}),
       ...(carried && carryDeep ? { carryDepth: carryDeep } : {}),
@@ -417,12 +451,15 @@ export class SelfAwarenessWorld implements World {
         // 推理模型会先花几百 token 想，120 不够——实测会被 reasoning 吃干，正文为空
         maxTokens: 600,
         temperature: 0.7,
+        onUsage: (usage) => this.reportUsage(usage, endpoint.model),
       },
       buildReflectMessages(recent, last?.text),
     );
     // 失败别清零：攒了这么久的重要度，一次网络抖动不该白扔
     if (!res.ok || !res.text) {
       this.lastError = `反思失败：${res.reason ?? '空返回'}`;
+      this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
+      saveBudget(this.dataDir, this.budget);
       return;
     }
 
@@ -497,9 +534,12 @@ export class SelfAwarenessWorld implements World {
     if (now - this.lastActivityProbe < 30_000) return this.lastActivityAt;
     this.lastActivityProbe = now;
     try {
-      const events = (this.host?.store?.range({ origin: 'external', limit: 40 }) ?? []) as { ts?: string }[];
-      let best = 0;
+      const events = this.host?.store?.range({ origin: 'external', limit: 80 }) ?? [];
+      let best = this.lastActivityAt;
       for (const e of events) {
+        const key = e.senderKey ?? '';
+        if (!/^(desktop-pet\.(chat|voice|answer|message|text)$|private:|qq\.private\.|qq-official\.c2c[.:]|starpost\.private\.)/.test(key)) continue;
+        if (e.type === 'desktop-pet.self' || e.meta?.dismissed === true || /\.(sent|attempt)$/.test(e.type ?? '') || e.tags?.includes('speak') || /^准备发送\s*(?:→|->)/.test(String(e.text ?? '').trim())) continue;
         const t = Date.parse(String(e.ts ?? ''));
         if (Number.isFinite(t) && t > best && t <= now + 60_000) best = t;
       }
@@ -571,8 +611,7 @@ export class SelfAwarenessWorld implements World {
       if (!s) continue;
       try {
         const c = JSON.parse(s) as CardLite;
-        if (c.status === 'retired') continue;
-        if (!c.text) continue;
+        if (typeof c?.id !== 'string' || typeof c.text !== 'string' || !c.text.trim() || c.status === 'retired') continue;
         out.push(c);
       } catch {
         // 坏行跳过
@@ -594,6 +633,7 @@ export class SelfAwarenessWorld implements World {
     if (!want) return [];
 
     const used = this.pool.seedsUsedSince(now - SEED_REUSE_MS);
+    const suggestKeep = this.cfg().suggestMemoryKeep === true;
     const rank = <T extends { score: number }>(list: T[]) => list.sort((a, b) => b.score - a.score);
 
     const cards = this.cards()
@@ -608,6 +648,7 @@ export class SelfAwarenessWorld implements World {
           ref: `c:${c.id.slice(0, 8)}`,
           text: c.text,
           from: 'card' as const,
+          keepCardId: suggestKeep && c.kind === 'episode' && c.keepLongTerm !== true && /^[\w-]{1,60}$/.test(c.id) ? c.id : undefined,
           score: ((Number(c.weight) || 0.5) * 0.5 + fresh * 0.5) * bias + Math.random() * 0.3,
         };
       });
@@ -621,9 +662,9 @@ export class SelfAwarenessWorld implements World {
       const top = rank(raws)[0];
       picked.push({ ref: top.ref, text: top.text, from: 'raw' });
     }
-    for (const c of rank(cards)) {
+    for (const { ref, text, from, keepCardId } of rank(cards)) {
       if (picked.length >= want) break;
-      picked.push({ ref: c.ref, text: c.text, from: 'card' });
+      picked.push({ ref, text, from, keepCardId });
     }
     // 卡片不够就用原文补
     for (const r of rank(raws)) {
@@ -650,12 +691,13 @@ export class SelfAwarenessWorld implements World {
     const junk = /^(选了|点了|返回|打开|关闭|确认|取消|好的|嗯|哦|在吗)/;
     const out: Seed[] = [];
     for (let i = lines.length - 1; i >= 0 && out.length < 14; i -= 1) {
-      let e: { cursor?: number; ts?: string; text?: string };
+      let e: { cursor?: number; ts?: string; text?: string; sender?: string };
       try {
         e = JSON.parse(lines[i]) as typeof e;
       } catch {
         continue;
       }
+      if (e.sender === 'desktop-pet.self') continue;
       const text = String(e.text ?? '').replace(/\s+/g, ' ').trim();
       if (text.length < 12 || text.length > 70) continue;
       if (!/[，。？！…]/.test(text)) continue;
@@ -685,8 +727,9 @@ export class SelfAwarenessWorld implements World {
     if (typeof core?.energy === 'number') bits.push(`精力 ${Math.round(core.energy)}`);
     if (typeof core?.mood === 'number') bits.push(`心情${moodWord(core.mood)}`);
 
-    const lastUser = core?.lastUserAt ? Date.parse(core.lastUserAt) : 0;
-    const silence = Number.isFinite(lastUser) && lastUser > 0 ? humanSpan(now - lastUser) : '';
+    const lastTalk = core?.lastTalkAt ?? core?.lastUserAt;
+    const lastUser = lastTalk ? Date.parse(lastTalk) : 0;
+    const silence = lastUser > 0 && lastUser <= now - 60_000 ? humanSpan(now - lastUser) : '';
 
     const memories = seeds.map((c) => clip(c.text, 70));
     // 没有引子的时候，给几条背景，别让她对着空气想
@@ -698,10 +741,12 @@ export class SelfAwarenessWorld implements World {
     }
 
     const reflections = this.pool.reflections();
+    const keepCandidates = seeds.flatMap((seed, index) => seed.keepCardId ? [index + 1] : []);
     return {
       now: bits.join('，'),
       silence,
       memories,
+      ...(keepCandidates.length ? { keepCandidates } : {}),
       recent: this.pool.recent(3).map((t) => clip(t.text, 60)),
       lastNote,
       focus: carry ? clip(carry, 50) : seeds[0] ? clip(seeds[0].text, 50) : undefined,
@@ -721,19 +766,15 @@ export class SelfAwarenessWorld implements World {
    * 不然「删了」只是时间线看不见，卡片还在星图上。
    */
   private deleteThought(id: string): boolean {
-    const hit = this.pool.remove(id);
-    if (!hit) return false;
-    try {
+    const hit = this.pool.remove(id, () => {
       appendFileSync(
         join(this.dataDir, 'deleted-thoughts.jsonl'),
-        `${JSON.stringify({ id: hit.id, ts: new Date().toISOString() })}\n`,
+        `${JSON.stringify({ id, ts: new Date().toISOString() })}\n`,
         'utf8',
       );
-    } catch {
-      // 墓碑写不上不影响删除本身，卡片手动删
-    }
+    });
+    if (!hit) return false;
     if (this.lastSnapshot && this.lastSnapshot.ts === hit.ts) this.lastSnapshot = null;
-    this.host?.log?.info?.('[self-awareness] 删了一条想法', { id: hit.id });
     return true;
   }
 
@@ -745,6 +786,7 @@ export class SelfAwarenessWorld implements World {
     const out: { id: string; text: string; ageMin: number; depth: number }[] = [];
     for (const t of this.pool.all().slice(-12).reverse()) {
       if (!t.nextNote) continue;
+      if ((Number(t.carryDepth) || 0) >= CARRY_MAX_DEPTH) continue;
       const at = Date.parse(t.ts) || 0;
       if (!at || now - at > noteTtlMs(t)) continue;
       out.push({
@@ -817,6 +859,7 @@ export class SelfAwarenessWorld implements World {
         apiKey: String(cfg.apiKey ?? '').trim(),
         maxTokens: 400,
         temperature: 0,
+        onUsage: (usage) => this.reportUsage(usage, endpoint.model),
       },
       [
         { role: 'system', content: '只回一个字：好' },
@@ -825,6 +868,7 @@ export class SelfAwarenessWorld implements World {
     );
     const ms = Date.now() - started;
     if (!res.ok) return { ok: false, ms, error: res.reason ?? '未知错误' };
+    this.startupNote = null;
     return { ok: true, ms, model: endpoint.model };
   }
 
@@ -882,7 +926,7 @@ export class SelfAwarenessWorld implements World {
         .slice(-5)
         .reverse()
         .map((r) => ({ ts: r.ts, text: r.text, fromCount: r.fromCount })),
-      error: this.lastError || null,
+      error: this.lastError || this.startupNote,
     };
   }
 
@@ -900,7 +944,7 @@ export class SelfAwarenessWorld implements World {
       today: { count: this.budget.count, tokens: this.budget.tokens },
       limit: { count: Number(cfg.dailyLimit) || 0, tokens: Number(cfg.dailyTokenBudget) || 0 },
       nextDueAt: this.budget.nextDueAt ?? null,
-      error: this.lastError || null,
+      error: this.lastError || this.startupNote,
       thoughtFile: this.pool.file,
     };
   }

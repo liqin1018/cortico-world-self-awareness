@@ -1,8 +1,7 @@
 /**
- * 她的时间线：一个只读的本地页面。
+ * 她的时间线：一个本地页面。
  *
- * 只绑 127.0.0.1，不对外。没有写操作，没有令牌——它只把 thoughts.jsonl
- * 和 reflections.jsonl 摊开给人看。
+ * 只绑 127.0.0.1，不对外。删除想法和手动测接口需要页面令牌。
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
@@ -37,7 +36,7 @@ export class ThoughtSite {
   private listening = 0;
   private lastProbe = 0;
   private readonly hooks: SiteHooks;
-  /** 写操作的口令：随页面下发，只防跨站脚本顺手调本地接口，不当成鉴权。 */
+  /** 操作口令：随页面下发，只防跨站脚本顺手调本地接口，不当成鉴权。 */
   private readonly token = randomUUID().replace(/-/g, '').slice(0, 20);
 
   constructor(hooks: SiteHooks) {
@@ -68,7 +67,14 @@ export class ThoughtSite {
 
   private tryListen(port: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const server = createServer((req, rsp) => this.handle(req, rsp));
+      const server = createServer((req, rsp) => {
+        try {
+          this.handle(req, rsp);
+        } catch {
+          if (rsp.headersSent) rsp.destroy();
+          else rsp.writeHead(500).end('internal server error');
+        }
+      });
       const onError = () => {
         server.removeListener('listening', onListening);
         server.close();
@@ -104,10 +110,20 @@ export class ThoughtSite {
       rsp.writeHead(403).end('forbidden');
       return;
     }
-    const url = new URL(req.url ?? '/', `http://${HOST}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${HOST}`);
+    } catch {
+      rsp.writeHead(400).end('bad request');
+      return;
+    }
     if (url.pathname === '/api/probe') {
       if (req.method !== 'POST') {
         rsp.writeHead(405, { allow: 'POST' }).end('只接受 POST');
+        return;
+      }
+      if (req.headers['x-sa-token'] !== this.token) {
+        rsp.writeHead(403).end('forbidden');
         return;
       }
       const now = Date.now();

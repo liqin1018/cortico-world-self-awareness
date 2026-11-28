@@ -36,13 +36,13 @@ html[data-mode="light"] {
   --line-soft: rgba(40, 78, 104, .09);
   --text: #17263a;
   --muted: #54677d;
-  --faint: #8296a8;
-  --cyan: #168f83;
+  --faint: #5a6f83;
+  --cyan: #0b6f66;
   --cyan-soft: rgba(22, 143, 131, .1);
   --purple: #7a4fd0;
   --purple-soft: rgba(122, 79, 208, .1);
   --blue: #2f6fbe;
-  --amber: #a4711b;
+  --amber: #855a12;
   --rose: #b8346c;
   --red: #c0392b;
 }
@@ -213,9 +213,33 @@ html[data-mode="light"] .next-card {
 html[data-mode="light"] .probe button { border-color: rgba(22, 143, 131, .38); }
 html[data-mode="light"] .brand-mark { box-shadow: 0 0 0 4px rgba(22, 143, 131, .1); }
 html[data-mode="light"] .live-dot { box-shadow: 0 0 10px rgba(22, 143, 131, .5); }
+
+.skip-link {
+  position: fixed; left: 12px; top: 10px; z-index: 20;
+  padding: 7px 11px; border: 1px solid var(--cyan); border-radius: 6px;
+  background: var(--surface); color: var(--text);
+  transform: translateY(-160%); transition: transform .15s ease;
+}
+.skip-link:focus { transform: translateY(0); }
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+html[data-mode="light"] .note-line span { color: var(--purple); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+}
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main">跳到主内容</a>
 <div class="wrap">
   <header class="topbar">
     <div class="brand">
@@ -223,7 +247,7 @@ html[data-mode="light"] .live-dot { box-shadow: 0 0 10px rgba(22, 143, 131, .5);
       <div><span class="brand-title">她的时间线</span><span class="brand-sub" id="sub">SELF-AWARENESS / LOADING</span></div>
     </div>
     <div class="top-right">
-      <div class="live"><span class="live-dot" id="liveDot"></span><span id="liveText">正在读取状态</span></div>
+      <div class="live" role="status" aria-live="polite" aria-atomic="true"><span class="live-dot" id="liveDot"></span><span id="liveText">正在读取状态</span></div>
       <button class="theme-btn" id="themeBtn" type="button" title="切换深浅色" aria-label="切换深浅色">☾</button>
     </div>
   </header>
@@ -248,17 +272,17 @@ html[data-mode="light"] .live-dot { box-shadow: 0 0 10px rgba(22, 143, 131, .5);
     <div class="signal"><div class="signal-label">ARCHIVE / 记录</div><div class="signal-value" id="totalThoughts">0</div><div class="signal-note">条思绪</div></div>
   </section>
 
-  <div id="err"></div>
+  <div id="err" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <div class="layout">
-    <main>
+    <main id="main" tabindex="-1">
       <div class="section-head"><h2 class="section-title">THOUGHT STREAM / 思绪流</h2><span class="section-count" id="sectionCount">0 EVENTS</span></div>
-      <div class="filters" role="tablist" aria-label="筛选思绪类型">
-        <button class="filter active" data-filter="all">全部</button>
-        <button class="filter" data-filter="reflect">回看</button>
-        <button class="filter" data-filter="wonder">走神</button>
-        <button class="filter" data-filter="plan">打算</button>
-        <button class="filter" data-filter="doubt">琢磨</button>
-        <button class="filter" data-filter="synthesize">综合</button>
+      <div class="filters" id="filters" role="tablist" aria-label="筛选思绪类型">
+        <button class="filter active" id="filter-all" role="tab" aria-selected="true" aria-controls="list" tabindex="0" data-filter="all">全部</button>
+        <button class="filter" id="filter-reflect" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="reflect">回看</button>
+        <button class="filter" id="filter-wonder" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="wonder">走神</button>
+        <button class="filter" id="filter-plan" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="plan">打算</button>
+        <button class="filter" id="filter-doubt" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="doubt">琢磨</button>
+        <button class="filter" id="filter-synthesize" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="synthesize">综合</button>
       </div>
       <div class="mode-legend">
         <span><i style="background:var(--cyan)"></i><b>回看</b>想起以前的事</span>
@@ -267,7 +291,7 @@ html[data-mode="light"] .live-dot { box-shadow: 0 0 10px rgba(22, 143, 131, .5);
         <span><i style="background:var(--amber)"></i><b>琢磨</b>一件没想明白的</span>
         <span><i style="background:var(--rose)"></i><b>综合</b>两件不相干的事找共同点</span>
       </div>
-      <div id="list"><div class="empty">还没有想法。<br>她会在安静时留下下一条思绪，第一条通常要等几分钟。</div></div>
+      <div id="list" role="tabpanel" aria-labelledby="filter-all" tabindex="0"><div class="empty">还没有想法。<br>她会在安静时留下下一条思绪，第一条通常要等几分钟。</div></div>
       <section class="reflections" id="reflWrap" hidden>
         <div class="section-head"><h2 class="section-title">SELF REVIEW / 她对自己的看法</h2></div>
         <div id="refl"></div>
@@ -289,7 +313,7 @@ html[data-mode="light"] .live-dot { box-shadow: 0 0 10px rgba(22, 143, 131, .5);
           <div class="detail"><span>DAILY LIMIT</span><b id="dailyLimit">--</b></div>
           <div class="detail"><span>LAST ERROR</span><b id="lastError">NONE</b></div>
         </div>
-        <div class="probe"><span class="probe-result" id="probeMsg">接口检测不会写入思绪</span><button id="probe" title="发送一次最小请求来测试接口">测接口</button></div>
+        <div class="probe"><span class="probe-result" id="probeMsg" aria-live="polite" aria-atomic="true">接口检测不会写入思绪</span><button id="probe" type="button" title="发送一次最小请求来测试接口">测接口</button></div>
       </section>
       <section class="card">
         <div class="card-title"><span>ABOUT THIS SPACE / 关于这里</span></div>
@@ -357,7 +381,7 @@ function renderThoughts() {
         <div class="meta"><span>${clock(t.ts)}</span><span class="mode">${esc(MODE_NAME[t.mode] || t.mode || '思绪')}</span>${t.phase ? `<span>${esc(t.phase)}</span>` : ''}${t.energy != null ? `<span>精力 ${t.energy}</span>` : ''}${dots(t.importance)}${t.carry ? `<span class="carry">${(t.carryGapMin ?? 0) >= 360 ? '跨夜接着想' : '接着上一条'}</span>` : ''}${t.rest ? '<span class="rest-tag">她先搁着了</span>' : ''}</div>
         <div class="text">${esc(t.text)}</div>
         ${t.nextNote ? `<div class="note-line">留给下一次：${esc(t.nextNote)}${t.nextIn ? `<span>+${esc(t.nextIn)} MIN</span>` : ''}</div>` : ''}
-        <button class="del" data-del="${esc(t.id)}" title="删除这条">删除</button>
+        <button class="del" type="button" data-del="${esc(t.id)}" title="删除这条" aria-label="删除这条想法">删除</button>
       </article>`).join('')}
     </div></section>`).join('');
 }
@@ -401,20 +425,43 @@ async function load() {
   try { const rsp = await fetch('/api/data', { cache: 'no-store' }); render(await rsp.json()); }
   catch (e) { document.getElementById('sub').textContent = 'SELF-AWARENESS / UNAVAILABLE'; document.getElementById('liveText').textContent = '读不到时间线服务'; document.getElementById('liveDot').className = 'live-dot error'; }
 }
-document.querySelectorAll('.filter').forEach((button) => button.addEventListener('click', () => {
+const filterButtons = [...document.querySelectorAll('.filter')];
+function selectFilter(button) {
   activeFilter = button.dataset.filter;
-  document.querySelectorAll('.filter').forEach((b) => b.classList.toggle('active', b === button));
+  filterButtons.forEach((b) => {
+    const active = b === button;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
+    b.tabIndex = active ? 0 : -1;
+  });
+  document.getElementById('list').setAttribute('aria-labelledby', button.id);
   renderThoughts();
-}));
+}
+filterButtons.forEach((button, index) => {
+  button.addEventListener('click', () => selectFilter(button));
+  button.addEventListener('keydown', (event) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const nextIndex =
+      event.key === 'Home' ? 0 : event.key === 'End' ? filterButtons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + filterButtons.length) % filterButtons.length;
+    filterButtons[nextIndex].focus();
+    selectFilter(filterButtons[nextIndex]);
+  });
+});
 const probeButton = document.getElementById('probe');
 const probeMsg = document.getElementById('probeMsg');
 probeButton.addEventListener('click', async () => {
   probeButton.disabled = true; probeButton.textContent = '检测中'; probeMsg.className = 'probe-result'; probeMsg.textContent = '发送最小请求…';
   try {
-    const rsp = await fetch('/api/probe', { method: 'POST' }); const r = await rsp.json();
-    if (r.throttled) { probeMsg.className = 'probe-result wait'; probeMsg.textContent = '刚测过，请稍等'; }
-    else if (r.ok) { probeMsg.className = 'probe-result ok'; probeMsg.textContent = `通了 · ${r.ms}ms`; }
-    else { probeMsg.className = 'probe-result bad'; probeMsg.textContent = '没通 · 查看错误'; }
+    const rsp = await fetch('/api/probe', { method: 'POST', headers: { 'x-sa-token': TOKEN } });
+    if (rsp.status === 403) { probeMsg.className = 'probe-result wait'; probeMsg.textContent = '页面令牌未就绪，请稍后重试'; }
+    else {
+      const result = await rsp.json();
+      if (result.throttled) { probeMsg.className = 'probe-result wait'; probeMsg.textContent = '刚测过，请稍等'; }
+      else if (result.ok) { probeMsg.className = 'probe-result ok'; probeMsg.textContent = `通了 · ${result.ms}ms`; }
+      else { probeMsg.className = 'probe-result bad'; probeMsg.textContent = '没通 · 查看错误'; }
+    }
   } catch (e) { probeMsg.className = 'probe-result bad'; probeMsg.textContent = '服务不可达'; }
   setTimeout(() => { probeButton.disabled = false; probeButton.textContent = '测接口'; }, 8000);
 });

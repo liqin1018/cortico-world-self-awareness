@@ -2,7 +2,9 @@
  * 自检：节奏算法、JSON 容错、预算闸门、睡眠静默、完整一次 tick。
  * 用假 fetch，不真的花钱。
  */
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SELF_AWARENESS_DEFAULTS, resolveEndpoint, type SelfAwarenessConfig } from '../src/config.ts';
@@ -10,6 +12,7 @@ import { density, nextGapMinutes, noteTtlMs, ThoughtPool, REFLECT_THRESHOLD } fr
 import { parseThought, buildMessages } from '../src/think.ts';
 import { readUrges } from '../src/urge.ts';
 import { SelfAwarenessWorld } from '../src/world.ts';
+import { ThoughtSite } from '../src/site.ts';
 
 let bad = 0;
 let total = 0;
@@ -226,7 +229,7 @@ await (async () => {
   const justNow = new Date(Date.now() - 2 * 60_000).toISOString();
   const hostWithTalk = {
     log: { info: () => {}, warn: () => {}, error: () => {} },
-    store: { range: () => [{ ts: justNow, origin: 'external' }] },
+    store: { range: () => [{ ts: justNow, origin: 'external', senderKey: 'desktop-pet.chat' }] },
     pushEvent: async () => true,
   };
 
@@ -259,7 +262,7 @@ await (async () => {
   const old = new Date(Date.now() - 90 * 60_000).toISOString();
   const hostIdle = {
     log: { info: () => {}, warn: () => {}, error: () => {} },
-    store: { range: () => [{ ts: old, origin: 'external' }] },
+    store: { range: () => [{ ts: old, origin: 'external', senderKey: 'desktop-pet.voice' }, { ts: new Date().toISOString(), origin: 'external', senderKey: 'desktop-pet.self' }] },
     pushEvent: async () => true,
   };
 
@@ -511,7 +514,7 @@ await (async () => {
   const lastUserTs = new Date(Date.now() - 10 * 60_000).toISOString();
   const hostTenMin = {
     log: { info: () => {}, warn: () => {}, error: () => {} },
-    store: { range: () => [{ ts: lastUserTs, origin: 'external' }] },
+    store: { range: () => [{ ts: lastUserTs, origin: 'external', senderKey: 'desktop-pet.text' }] },
     pushEvent: async () => true,
   };
   const tick = async (world: unknown) => {
@@ -592,14 +595,363 @@ await (async () => {
     JSON.stringify({ id: 'k1', ts: new Date().toISOString(), mode: 'wonder', text: '留下', importance: 5, seeds: [] }),
     JSON.stringify({ id: 'k2', ts: new Date().toISOString(), mode: 'wonder', text: '删掉', importance: 5, seeds: [] }),
   ].join('\n') + '\n', 'utf8');
-  const pool = (world as unknown as { pool: { cache: unknown; remove(id: string): unknown } }).pool;
+  const state = world as unknown as { pool: { cache: unknown }; deleteThought(id: string): boolean };
+  const pool = state.pool;
   pool.cache = null;
-  const removed = pool.remove('k2');
+  mkdirSync(join(dir, 'deleted-thoughts.jsonl'));
+  let failed = false;
+  try { state.deleteThought('k2'); } catch { failed = true; }
+  ok(failed && readFileSync(file, 'utf8').includes('k2'), '墓碑无法写入时保留原文');
+  rmdirSync(join(dir, 'deleted-thoughts.jsonl'));
+  const removed = state.deleteThought('k2');
   ok(Boolean(removed), '81) 删除返回被删的那条');
   const left = readFileSync(file, 'utf8');
   ok(left.includes('k1') && !left.includes('k2'), '82) 文件里真的少了');
   ok(existsSync(`${file}.bak`), '83) 删前留了 .bak 备份');
-  ok(pool.remove('nope') === null, '84) 删不存在的返回 null');
+  ok(!state.deleteThought('nope'), '84) 删不存在的返回 false');
+  ok(JSON.parse(readFileSync(join(dir, 'deleted-thoughts.jsonl'), 'utf8')).id === 'k2', '删除只记录对应的想法 ID');
+}
+
+{
+  let probes = 0;
+  const site = new ThoughtSite({
+    data: () => ({}),
+    deleteThought: () => { throw new Error('fake storage failure'); },
+    probe: async () => { probes += 1; return { ok: true, ms: 1 }; },
+  });
+  const origin = await site.start(17802);
+  if (!origin) throw new Error('测试页面没有启动');
+  try {
+    const { writeToken } = await (await fetch(`${origin}/api/data`)).json();
+    const failed = await fetch(`${origin}/api/thought?id=test`, {
+      method: 'DELETE', headers: { 'x-sa-token': writeToken },
+    });
+    ok(failed.status === 500 && (await fetch(`${origin}/api/data`)).ok, '页面：处理异常后仍能服务后续请求');
+    const malformed = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port: site.port, path: '//', method: 'GET' }, (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    ok(malformed === 400 && (await fetch(`${origin}/api/data`)).ok, '页面：畸形 URL 返回 400，站点不崩');
+    const probeUrl = `${origin}/api/probe`;
+    const missing = await fetch(probeUrl, { method: 'POST' });
+    const wrong = await fetch(probeUrl, { method: 'POST', headers: { 'x-sa-token': 'wrong' } });
+    ok(missing.status === 403 && wrong.status === 403 && probes === 0, '页面：无有效令牌不会触发自检');
+    const probeOptions = { method: 'POST', headers: { 'x-sa-token': writeToken } };
+    const allowed = await fetch(probeUrl, probeOptions);
+    const throttled = await fetch(probeUrl, probeOptions);
+    ok(allowed.ok && throttled.status === 429 && probes === 1, '页面：有效令牌能自检，且保留限流');
+  } finally {
+    await site.stop();
+  }
+}
+
+{
+  const { world } = makeWorld({ enabled: true });
+  const context = world as unknown as {
+    buildContext(core: { lastTalkAt?: string; lastUserAt?: string }, now: number, seeds: []): { silence: string };
+  };
+  const now = Date.now();
+  const recent = new Date(now - 90 * 60_000).toISOString();
+  const older = new Date(now - 4 * 3_600_000).toISOString();
+  ok(context.buildContext({ lastTalkAt: recent, lastUserAt: older }, now, []).silence === '1.5 小时', '上下文：优先读取记忆核心的 lastTalkAt');
+  ok(context.buildContext({ lastUserAt: recent }, now, []).silence === '1.5 小时', '上下文：兼容旧的 lastUserAt');
+  ok(context.buildContext({ lastTalkAt: new Date(now + 60_000).toISOString() }, now, []).silence === '', '上下文：不显示未来的对话时间');
+}
+
+{
+  const { world } = makeWorld({ enabled: true, probeOnStart: true, siteEnabled: false });
+  const realFetch = globalThis.fetch;
+  const fakeHost = host();
+  const startupWarning = new Promise<void>((resolve) => { fakeHost.log.warn = resolve; });
+  const state = world as unknown as { siteData(): Record<string, unknown> };
+  try {
+    globalThis.fetch = (async () => new Response('bad key', { status: 401 })) as typeof fetch;
+    await world.start(fakeHost as never);
+    await startupWarning;
+    const lamp = world.webUi().lamps?.[0];
+    ok(lamp?.state === 'error' && String(lamp.hint).includes('401') && String(state.siteData().error).includes('401'), '启动自检：失败显示在状态灯和时间线');
+    globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: '好' } }] })) as typeof fetch;
+    const recovered = await world.probe();
+    ok(recovered.ok && world.webUi().lamps?.[0]?.state === 'online' && state.siteData().error === null && world.snapshot().error === null, '启动自检：测通后清掉旧错误');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+/* 18) 开放旧线也不能绕过接续上限 */
+{
+  const { world, root } = makeWorld({ enabled: true, siteEnabled: false });
+  const dir = join(root, 'self-awareness');
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const ts = new Date(now - 60 * 60_000).toISOString();
+  writeFileSync(join(dir, 'thoughts.jsonl'), [
+    JSON.stringify({ id: 'deep', ts, mode: 'reflect', text: '已经接了两跳的线', importance: 6, seeds: [], nextNote: '别再钻了', carryDepth: 2 }),
+    JSON.stringify({ id: 'shallow', ts, mode: 'wonder', text: '还能再接一次的线', importance: 6, seeds: [], nextNote: '明早看', carryDepth: 1 }),
+  ].join('\n') + '\n', 'utf8');
+  (world as unknown as { pool: { cache: unknown } }).pool.cache = null;
+
+  const loops = (world as unknown as {
+    openLoops(at: number): { text: string; depth: number }[];
+  }).openLoops(now);
+  ok(loops.length === 1 && loops[0].text === '还能再接一次的线', '开放旧线：深度 2 不再提供');
+  ok(loops[0]?.depth === 1, '开放旧线：深度 1 仍可接');
+}
+
+/* 19) 空内容重试：两次调用的 token 都要进本地预算 */
+{
+  const { world } = makeWorld({ enabled: true, dailyLimit: 5, dailyTokenBudget: 100_000, siteEnabled: false });
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '' }, finish_reason: 'length' }],
+          usage: { prompt_tokens: 1200, completion_tokens: 600 },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '{"thought":"重试后终于想到了","importance":5}' } }],
+        usage: { prompt_tokens: 1200, completion_tokens: 40 },
+      }),
+    };
+  }) as never;
+
+  try {
+    await world.start(host() as never);
+    (world as unknown as { budget: { nextDueAt?: string } }).budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await (world as unknown as { tick(): Promise<void> }).tick();
+    const snap = world.snapshot() as { totalThoughts: number; today: { count: number; tokens: number } };
+    ok(calls === 2 && snap.totalThoughts === 1, '空内容重试：只重试一次并落库');
+    ok(snap.today.count === 1 && snap.today.tokens === 3040, '空内容重试：两次用量都算进预算');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+/* 20) 连续空内容只重试一次，失败也记账 */
+{
+  const { world } = makeWorld({ enabled: true, dailyLimit: 5, dailyTokenBudget: 100_000, siteEnabled: false });
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '' }, finish_reason: 'length' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }),
+    };
+  }) as never;
+
+  try {
+    await world.start(host() as never);
+    (world as unknown as { budget: { nextDueAt?: string } }).budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await (world as unknown as { tick(): Promise<void> }).tick();
+    const snap = world.snapshot() as {
+      totalThoughts: number;
+      today: { count: number; tokens: number };
+      error: string | null;
+    };
+    ok(calls === 2 && snap.totalThoughts === 0, '连续空内容：只重试一次');
+    ok(snap.today.count === 0 && snap.today.tokens === 30 && String(snap.error ?? '').includes('空内容'), '连续空内容：失败也记 token');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+/* 21) 反思失败：保留待反思重要度，也要记下已花的 token */
+{
+  const { world, root } = makeWorld({ enabled: true, dailyLimit: 20, siteEnabled: false });
+  const dir = join(root, 'self-awareness');
+  mkdirSync(dir, { recursive: true });
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  writeFileSync(join(dir, 'thoughts.jsonl'), [
+    JSON.stringify({ id: 'old1', ts: old, mode: 'wonder', text: '第一条旧想法', importance: 4, seeds: [] }),
+    JSON.stringify({ id: 'old2', ts: old, mode: 'wonder', text: '第二条旧想法', importance: 4, seeds: [] }),
+  ].join('\n') + '\n', 'utf8');
+  (world as unknown as { pool: { cache: unknown } }).pool.cache = null;
+
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"thought":"今天又想了一遍","importance":5}' } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        }),
+      };
+    }
+    return { ok: false, status: 500, text: async () => 'reflection down' };
+  }) as never;
+
+  try {
+    await world.start(host() as never);
+    const state = world as unknown as {
+      budget: { pendingImportance: number; nextDueAt?: string; tokens: number };
+      tick(): Promise<void>;
+    };
+    state.budget.pendingImportance = 30;
+    state.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await state.tick();
+    const snap = world.snapshot() as { error: string | null };
+    ok(calls === 2 && state.budget.tokens === 120, '反思失败：思考的 token 仍然记账');
+    ok(state.budget.pendingImportance >= 30, '反思失败：待反思重要度不清零');
+    ok(String(snap.error ?? '').includes('反思失败'), '反思失败：错误能显示出来');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+/* 22) 宿主统计：思考与自检都上报，自检不占本地预算 */
+{
+  const { world } = makeWorld({ enabled: true, dailyLimit: 5, dailyTokenBudget: 100_000, siteEnabled: false });
+  const reports: { usage: Record<string, number>; opts?: { model?: string } }[] = [];
+  const fakeHost = {
+    ...host(),
+    reportUsage: (usage: Record<string, number>, opts?: { model?: string }) => {
+      reports.push({ usage, opts });
+    },
+  };
+  const realFetch = globalThis.fetch;
+  const mutableCfg = (world as unknown as { ctx: { cfg: { model?: string } } }).ctx.cfg;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      mutableCfg.model = 'changed';
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"thought":"上报一次思考","importance":5}' } }],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            prompt_tokens_details: { cached_tokens: 30 },
+            completion_tokens_details: { reasoning_tokens: 5 },
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '好' } }],
+        usage: { prompt_tokens: 12, completion_tokens: 2 },
+      }),
+    };
+  }) as never;
+
+  try {
+    await world.start(fakeHost as never);
+    (world as unknown as { budget: { nextDueAt?: string } }).budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await (world as unknown as { tick(): Promise<void> }).tick();
+    const probe = await (world as unknown as { probe(): Promise<{ ok: boolean }> }).probe();
+    const snap = world.snapshot() as { today: { count: number; tokens: number } };
+    const first = reports[0]?.usage ?? {};
+    const second = reports[1]?.usage ?? {};
+    ok(probe.ok && reports.length === 2, '宿主统计：思考和自检各上报一次');
+    ok(
+      first.promptTokens === 100
+      && first.completionTokens === 20
+      && first.cacheHitTokens === 30
+      && first.cacheMissTokens === 70
+      && first.reasoningTokens === 5
+      && reports[0]?.opts?.model === 'fake',
+      '宿主统计：字段和请求时模型名正确',
+    );
+    ok(second.promptTokens === 12 && second.cacheMissTokens === 12 && reports[1]?.opts?.model === 'changed', '宿主统计：自检用量也上报');
+    ok(snap.today.count === 1 && snap.today.tokens === 120, '宿主统计：自检不占本地预算');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+/* 23) 宿主统计抛错不能打断思考 */
+{
+  const { world } = makeWorld({ enabled: true, dailyLimit: 5, siteEnabled: false });
+  const fakeHost = {
+    ...host(),
+    reportUsage: () => {
+      throw new Error('stats down');
+    },
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    ok: true,
+    json: async () => ({
+      choices: [{ message: { content: '{"thought":"统计坏了也照常想","importance":4}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }),
+  })) as never;
+
+  try {
+    await world.start(fakeHost as never);
+    (world as unknown as { budget: { nextDueAt?: string } }).budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await (world as unknown as { tick(): Promise<void> }).tick();
+    const snap = world.snapshot() as { totalThoughts: number; error: string | null };
+    ok(snap.totalThoughts === 1 && snap.error === null, '宿主统计：抛错不影响思考');
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
+}
+
+for (const { enabled, choice, expected } of [
+  { enabled: undefined, choice: 2, expected: false },
+  { enabled: true, choice: 1, expected: false },
+  { enabled: true, choice: '2', expected: false },
+  { enabled: true, choice: 2, expected: true },
+]) {
+  const { world, root } = makeWorld({ enabled: true, suggestMemoryKeep: enabled, siteEnabled: false });
+  const coreFile = join(root, 'memory-core', 'cards.jsonl');
+  const before = readFileSync(coreFile, 'utf8');
+  writeFileSync(join(root, 'memory-core', 'turns.jsonl'), JSON.stringify({ cursor: 1, ts: new Date().toISOString(), text: '晚上去散步吧，今天刚好有凉风。' }) + '\n', 'utf8');
+  const internals = world as unknown as { budget: { nextDueAt?: string }; tick(): Promise<void>; nextMode(): { mode: 'wonder' } };
+  internals.nextMode = () => ({ mode: 'wonder' });
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  let mentioned = false;
+  let pushes = 0;
+  globalThis.fetch = (async (_input, init) => {
+    calls += 1;
+    const messages = JSON.parse(String(init?.body)).messages;
+    mentioned = messages[0].content.includes('"keep"') && messages[1].content.includes('[经历 2] 今天发帖被推了首页') && !messages[1].content.includes('[经历 1]');
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ thought: '那天确实挺开心', importance: 5, keep: { number: choice, reason: '值得纪念的一天' } }) } }] });
+  }) as typeof fetch;
+  try {
+    await world.start({ ...host(), pushEvent: async () => { pushes += 1; } } as never);
+    internals.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await internals.tick();
+    const thought = JSON.parse(readFileSync(join(root, 'self-awareness', 'thoughts.jsonl'), 'utf8').trim());
+    ok(calls === 1 && pushes === 0 && readFileSync(coreFile, 'utf8') === before, `保留建议：${String(enabled)}/${choice} 不多调模型、不推送、不改卡`);
+    ok(mentioned === Boolean(enabled), `保留建议：${String(enabled)}/${choice} 只给本轮经历编号`);
+    ok(expected ? thought.memoryKeep?.cardId === 'bbbbbbbb2222' && thought.memoryKeep.reason === '值得纪念的一天'
+      && thought.memoryKeep.textHash === createHash('sha256').update('今天发帖被推了首页').digest('hex') : !thought.memoryKeep,
+    `保留建议：${String(enabled)}/${choice} 只有合法的经历编号能提交建议`);
+  } finally {
+    globalThis.fetch = realFetch;
+    await world.stop();
+  }
 }
 
 console.log(bad ? `\n${bad} 项失败（共 ${total}）` : `\n全部通过（共 ${total} 项）`);
