@@ -12,6 +12,7 @@
 - **有成长档案**：在时间线顶部看「关于鱼」「关于主人」「共同经历」，展开可查日期、沿用的旧版本和来源，也可以在档案里纠正或移除一条。原始记忆和思绪不会被改动。
 - **本机可回看**：每条思绪带时间、模式、心情和精力，只存在这台机器上。
 - **能和记忆核心联动**：相关想法有机会在聊天时被带回来；也可开启「独处时自己保留重要记忆」。
+- **分工**：记忆核心从聊天原文补卡；这里只复盘她自己的想法，两边各写各的。
 
 <p align="center"><b>QQ 交流群：745879632</b> · <a href="https://github.com/liqin1018/cortico-world-self-awareness">GitHub</a> · <a href="https://www.npmjs.com/package/cortico-world-self-awareness">npm</a></p>
 
