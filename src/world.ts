@@ -655,7 +655,11 @@ export class SelfAwarenessWorld implements World {
     const record = this.growth().find((candidate) => candidate.id === id && !candidate.hidden);
     if (!record) return 404;
     if (version !== record.version) return 409;
-    saveGrowthEdit(this.dataDir, { id, version, text });
+    const card = record.reviewTopic === undefined && text !== null ? record.steps[0] : undefined;
+    saveGrowthEdit(this.dataDir, {
+      id, version, text,
+      ...(card ? { cardId: card.id, cardText: card.text } : {}),
+    });
     return 204;
   }
 

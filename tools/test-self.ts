@@ -1085,6 +1085,10 @@ for (const { enabled, choice, expected } of [
       && (await change(fish, data.writeToken)).status === 204
       && readFileSync(cardFile, 'utf8') === before && pool.all().some(({ id }) => id === source.id),
       '成长档案：更正与移除只写本地档案，不改记忆卡或想法');
+    const edits = JSON.parse(readFileSync(join(root, 'self-awareness', 'growth-edits.json'), 'utf8')) as Array<{ id: string; cardId?: string; cardText?: string }>;
+    const ownerEdit = edits.find(({ id }) => id === owner.id);
+    ok(ownerEdit?.cardId === current.id && ownerEdit?.cardText === current.text && !edits.find(({ id }) => id === fish.id)?.cardId,
+      '成长档案：更正带上真实卡片 ID 与当时文案，供记忆核心只读使用');
     await world.stop();
     world = restart();
     await world.start(host() as never);

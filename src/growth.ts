@@ -17,7 +17,7 @@ export interface GrowthCard {
   src?: { cursor: number; ts: string };
 }
 
-type GrowthEdit = { id: string; text: string | null; version: string };
+type GrowthEdit = { id: string; text: string | null; version: string; cardId?: string; cardText?: string };
 type Source = { id: string; ts?: string; text: string };
 type Step = Source & { sources?: Source[]; cursor?: number; sourceAt?: string };
 type RecordData = {
