@@ -203,6 +203,12 @@ code { color: var(--muted); font: 11px var(--mono); }
   color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer; transition: .18s ease;
 }
 .theme-btn:hover { color: var(--text); border-color: var(--cyan); background: var(--cyan-soft); }
+.export-btn {
+  padding: 0 10px; height: 30px; display: inline-flex; align-items: center;
+  border: 1px solid var(--line); border-radius: 7px; color: var(--muted);
+  font-size: 12px; text-decoration: none; transition: .18s ease;
+}
+.export-btn:hover { color: var(--text); border-color: var(--cyan); background: var(--cyan-soft); }
 html[data-mode="light"] body {
   background:
     linear-gradient(rgba(22, 143, 131, .05) 1px, transparent 1px),
@@ -257,6 +263,7 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
     </div>
     <div class="top-right">
       <div class="live" role="status" aria-live="polite" aria-atomic="true"><span class="live-dot" id="liveDot"></span><span id="liveText">正在读取状态</span></div>
+      <a class="export-btn" href="/api/backup" download title="导出想法、整理和成长档案">导出备份</a>
       <button class="theme-btn" id="themeBtn" type="button" title="切换深浅色" aria-label="切换深浅色">☾</button>
     </div>
   </header>

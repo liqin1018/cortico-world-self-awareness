@@ -113,6 +113,7 @@ export class SelfAwarenessWorld implements World {
     this.pool = new ThoughtPool(this.dataDir);
     this.site = new ThoughtSite({
       data: () => this.siteData(),
+      backup: () => this.exportBackup(),
       probe: () => this.probe(),
       deleteThought: (id) => this.deleteThought(id),
       editGrowth: (id, version, text) => this.editGrowth(id, version, text),
@@ -990,6 +991,17 @@ export class SelfAwarenessWorld implements World {
       })),
       growth: this.growth().filter((record) => !record.hidden),
       error: this.lastError || this.startupNote,
+    };
+  }
+
+  /** 导出想法、整理和成长档案；只读，不改任何文件。 */
+  private exportBackup(): Record<string, unknown> {
+    return {
+      exportedAt: new Date().toISOString(),
+      thoughts: this.pool.all(),
+      reflections: this.pool.reflections(),
+      growth: this.growth(),
+      growthEdits: readGrowthEdits(this.dataDir),
     };
   }
 

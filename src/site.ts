@@ -22,6 +22,8 @@ export interface ProbeResult {
 
 export interface SiteHooks {
   data(): unknown;
+  /** 导出想法、整理和成长档案。只读。 */
+  backup?(): unknown;
   /** 删一条想法。返回是否真的删掉了。 */
   deleteThought?(id: string): boolean;
   editGrowth?(id: string, version: string, text: string | null): number;
@@ -216,6 +218,25 @@ export class ThoughtSite {
         'cache-control': 'no-store',
       });
       rsp.end(body);
+      return;
+    }
+    if (url.pathname === '/api/backup') {
+      if (req.method !== 'GET') {
+        rsp.writeHead(405, { allow: 'GET' }).end();
+        return;
+      }
+      const data = this.hooks.backup?.();
+      if (!data) {
+        rsp.writeHead(501).end('这个版本不支持导出');
+        return;
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      rsp.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': `attachment; filename="self-awareness-backup-${stamp}.json"`,
+        'cache-control': 'no-store',
+      });
+      rsp.end(JSON.stringify(data, null, 2));
       return;
     }
     if (url.pathname === '/' || url.pathname === '/index.html') {

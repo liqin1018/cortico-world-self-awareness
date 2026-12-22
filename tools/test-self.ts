@@ -1089,6 +1089,14 @@ for (const { enabled, choice, expected } of [
     const ownerEdit = edits.find(({ id }) => id === owner.id);
     ok(ownerEdit?.cardId === current.id && ownerEdit?.cardText === current.text && !edits.find(({ id }) => id === fish.id)?.cardId,
       '成长档案：更正带上真实卡片 ID 与当时文案，供记忆核心只读使用');
+    const backup = await fetch(`${internals().site.origin}/api/backup`);
+    const dump = await backup.json() as { thoughts?: unknown[]; reflections?: unknown[]; growth?: Array<{ correction?: string }>; growthEdits?: Array<{ cardId?: string }> };
+    ok(backup.status === 200
+      && /attachment; filename="self-awareness-backup-.*\.json"/.test(backup.headers.get('content-disposition') ?? '')
+      && Array.isArray(dump.thoughts) && Array.isArray(dump.reflections)
+      && Boolean(dump.growth?.some(({ correction }) => correction === '更正：现在只在周末散步'))
+      && Boolean(dump.growthEdits?.some(({ cardId }) => cardId === current.id)),
+      '备份：导出想法、整理、成长档案与更正');
     await world.stop();
     world = restart();
     await world.start(host() as never);
