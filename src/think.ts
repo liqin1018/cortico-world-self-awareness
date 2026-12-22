@@ -33,7 +33,7 @@ export interface ThinkContext {
   /** 上一条是多久前写的（「8 小时」「两天」）。跨夜时得让她知道隔了多久。 */
   carryAgo?: string;
   /** 手上还挂着的几件没想完的事，她自己挑接哪条。 */
-  loops?: { text: string; ago: string; note?: string }[];
+  loops?: { text: string; ago: string; note?: string; memories?: string[] }[];
 }
 
 function systemPrompt(persona?: string): string {
@@ -108,7 +108,8 @@ export function buildMessages(mode: ThoughtMode, ctx: ThinkContext): { role: str
     lines.push(JSON.stringify(ctx.growthContext), '）');
   }
   if (ctx.memories.length) {
-    lines.push('（你记得的事：');
+    const scope = ctx.carry ? '（只供接着上次那句想）' : ctx.loops?.length ? '（只供另起话题）' : '';
+    lines.push(`（你记得的事${scope}：`);
     ctx.memories.forEach((memory, index) => {
       lines.push(ctx.keepCandidates?.includes(index + 1) ? `· [经历 ${index + 1}] ${memory}` : `· ${memory}`);
     });
@@ -124,7 +125,11 @@ export function buildMessages(mode: ThoughtMode, ctx: ThinkContext): { role: str
   lines.push('');
   if (ctx.loops?.length) {
     lines.push('（你手上还挂着这几件，没想完：');
-    ctx.loops.forEach((loop, index) => lines.push(`${index + 1}. ${loop.text}（${loop.ago}前写的）${loop.note ? ` 留给下次：${loop.note}` : ''}`));
+    ctx.loops.forEach((loop, index) => {
+      const evidence = loop.memories?.length ? ` 你记得的事：${JSON.stringify(loop.memories)}` : ' 只记得当时的感受。';
+      lines.push(`${index + 1}. ${loop.text}（${loop.ago}前写的）${loop.note ? ` 留给下次：${loop.note}` : ''}${evidence}`);
+    });
+    lines.push('接哪条就只用那条里「你记得的事」，缺了就只写感受。另起话题时也别借用旧线的细节。');
     lines.push('用 pick 选一条，可以继续、先搁着或收尾。想另起一件就写 0。）');
   }
   if (ctx.carry && ctx.focus) {

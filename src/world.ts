@@ -334,17 +334,23 @@ export class SelfAwarenessWorld implements World {
     if (await this.reviewOvernight(now, endpoint, cfg)) return;
 
     const { mode, carry, carryId, carryAgeMin, carryDepth } = this.nextMode();
-    const seeds = this.pickSeeds(mode, now);
     const loops = this.openLoops(now);
+    const loopIds = loops.map((loop) => loop.id);
+    const restored = this.restoreSeeds(carryId ? [...loopIds, carryId] : loopIds, now);
+    const seeds = carryId ? [] : this.pickSeeds(mode, now);
+    // 没留便签的短时接续不在候选列表里，依据跟着焦点走。
+    const focusSeeds = carryId && !loopIds.includes(carryId) ? restored.get(carryId) ?? [] : seeds;
     const firstUnread = loops[0]?.id !== this.budget.lastNoteId ? loops[0] : undefined;
+    const singleNote = loops.length === 1 && (!carryId || carryId === firstUnread?.id);
     const ctx = this.buildContext(
       core,
       now,
-      seeds,
+      focusSeeds,
       carry,
-      firstUnread?.note,
+      singleNote ? firstUnread?.note : undefined,
       carryAgeMin ? humanSpan(carryAgeMin * 60_000) : undefined,
       loops,
+      restored,
     );
     const review = !firstUnread ? this.growth(false).find((record) => record.next && !record.hidden
       && (record.steps[0].ts ?? '') > (this.budget.growthNoteThrough ?? '')
@@ -395,12 +401,12 @@ export class SelfAwarenessWorld implements World {
     const carryDeep = picked ? picked.depth + 1 : carryDepth;
     const continuedNote = picked?.note ?? loops.find((loop) => loop.id === parentId)?.note;
     const keep = res.keep;
-    const keepSeed = keep && !this.stopped && this.cfg().suggestMemoryKeep === true ? seeds[keep.number - 1] : undefined;
+    const keepSeed = keep && !carried && !this.stopped && this.cfg().suggestMemoryKeep === true ? seeds[keep.number - 1] : undefined;
     const thought = this.pool.add({
       ...res.thought,
       ts: new Date(now).toISOString(),
       ...(res.thought.rest && !res.thought.nextNote && continuedNote ? { nextNote: continuedNote, nextIn: res.thought.nextIn ?? REST_DEFAULT_MINUTES } : {}),
-      ...(parentId ? { continuedFrom: parentId } : {}),
+      ...(parentId ? { continuedFrom: parentId, seeds: (restored.get(parentId) ?? []).map((seed) => seed.ref) } : {}),
       ...(keep && keepSeed?.keepCardId ? { memoryKeep: {
         cardId: keepSeed.keepCardId,
         textHash: createHash('sha256').update(keepSeed.text).digest('hex'),
@@ -707,9 +713,9 @@ export class SelfAwarenessWorld implements World {
       const top = rank(raws)[0];
       picked.push({ ref: top.ref, text: top.text, from: 'raw' });
     }
-    for (const { ref, text, from, keepCardId } of rank(cards)) {
+    for (const { ref, text, from, keepCardId, cardId } of rank(cards)) {
       if (picked.length >= want) break;
-      picked.push({ ref, text, from, keepCardId });
+      picked.push({ ref, text, from, keepCardId, cardId });
     }
     // 卡片不够就用原文补
     for (const r of rank(raws)) {
@@ -720,8 +726,48 @@ export class SelfAwarenessWorld implements World {
     return picked;
   }
 
+  /** 模型在同一次请求里选线，先按想法分别找回依据，选定后只继承那一条。 */
+  private restoreSeeds(ids: string[], now: number): Map<string, Seed[]> {
+    const refsById = new Map<string, string[]>();
+    for (const id of new Set(ids)) {
+      let source = id;
+      for (let depth = 0; depth <= CARRY_MAX_DEPTH; depth++) {
+        const matches = this.pool.all().filter((thought) => thought.id === source);
+        if (matches.length !== 1) break;
+        const { seeds, continuedFrom } = matches[0];
+        if (Array.isArray(seeds) && seeds.length) {
+          refsById.set(id, [...new Set(seeds)].filter((ref) => typeof ref === 'string'));
+          break;
+        }
+        if (!continuedFrom) break;
+        source = continuedFrom;
+      }
+    }
+
+    const refs = [...refsById.values()].flat();
+    const cards = refs.some((ref) => ref.startsWith('c:')) ? this.cards(true) : [];
+    const raws = refs.some((ref) => ref.startsWith('r:')) ? this.rawSeeds(now, new Set(refs)) : [];
+    const restored = new Map<string, Seed[]>();
+    for (const [id, originals] of refsById) {
+      const seeds: Seed[] = [];
+      for (const ref of originals) {
+        if (seeds.length >= 2) break;
+        if (ref.startsWith('c:')) {
+          const hits = cards.filter((card) => `c:${card.id.slice(0, 8)}` === ref);
+          if (hits.length !== 1 || hits[0].status === 'retired') continue;
+          seeds.push({ ref, text: hits[0].text, from: 'card', cardId: hits[0].id });
+        } else {
+          const hits = raws.filter((raw) => raw.ref === ref);
+          if (hits.length === 1) seeds.push(hits[0]);
+        }
+      }
+      restored.set(id, seeds);
+    }
+    return restored;
+  }
+
   /** 从原文库里挑几句「像人说的话」：不要界面回执，不要长文，不要没标点的碎片。 */
-  private rawSeeds(now: number): Seed[] {
+  private rawSeeds(now: number, restore?: Set<string>): Seed[] {
     const dir = this.coreDir();
     if (!dir) return [];
     const file = join(dir, 'turns.jsonl');
@@ -732,17 +778,26 @@ export class SelfAwarenessWorld implements World {
     } catch {
       return [];
     }
-    const lines = raw.split('\n').filter(Boolean).slice(-140);
+    const all = raw.split('\n').filter(Boolean);
+    const lines = restore ? all : all.slice(-140);
     const junk = /^(选了|点了|返回|打开|关闭|确认|取消|好的|嗯|哦|在吗)/;
     const out: Seed[] = [];
-    for (let i = lines.length - 1; i >= 0 && out.length < 14; i -= 1) {
+    for (let i = lines.length - 1; i >= 0 && (restore || out.length < 14); i -= 1) {
       let e: { cursor?: number; ts?: string; text?: string; sender?: string };
       try {
         e = JSON.parse(lines[i]) as typeof e;
       } catch {
         continue;
       }
-      if (e.sender === 'desktop-pet.self') continue;
+      if (!e || e.sender === 'desktop-pet.self') continue;
+      if (restore) {
+        // 行号会随删除或归档变化，只有真实游标可以用来找回原话。
+        const ref = `r:${e.cursor}`;
+        if (restore.has(ref) && Number.isSafeInteger(e.cursor) && typeof e.text === 'string' && e.text.trim()) {
+          out.push({ ref, text: e.text, from: 'raw' });
+        }
+        continue;
+      }
       const text = String(e.text ?? '').replace(/\s+/g, ' ').trim();
       if (text.length < 12 || text.length > 70) continue;
       if (!/[，。？！…]/.test(text)) continue;
@@ -762,6 +817,7 @@ export class SelfAwarenessWorld implements World {
     lastNote?: string,
     carryAgo?: string,
     loops?: ReturnType<SelfAwarenessWorld['openLoops']>,
+    restored = new Map<string, Seed[]>(),
   ): ThinkContext {
     const tz = this.tz();
     // 「11-15 23:30（深夜）」——只说时间她不知道那是深夜，会想出「下午出去走走」
@@ -777,14 +833,18 @@ export class SelfAwarenessWorld implements World {
     const lastUser = lastTalk ? Date.parse(lastTalk) : 0;
     const silence = lastUser > 0 && lastUser <= now - 60_000 ? humanSpan(now - lastUser) : '';
 
-    const recent = seeds.length ? [] : this.cards()
+    const used = seeds.length || carry || loops?.length ? null : this.pool.seedsUsedSince(now - SEED_REUSE_MS);
+    const recent = !used ? [] : this.cards()
+      .filter((card) => !used.has(`c:${card.id.slice(0, 8)}`))
       .sort((left, right) => (Date.parse(right.createdAt ?? '') || 0) - (Date.parse(left.createdAt ?? '') || 0)).slice(0, 3);
     const relatedIds = new Set([...recent.map(({ id }) => id), ...seeds.flatMap((seed) => seed.cardId ? [seed.cardId] : [])]);
-    const growth = relatedIds.size ? this.growth().filter((record) => relatedIds.has(record.steps[0].id)) : [];
+    const hasRestoredCards = [...restored.values()].some((group) => group.some((seed) => seed.cardId));
+    const growth = relatedIds.size || hasRestoredCards ? this.growth() : [];
     const corrections = new Map(growth.filter((record) => !record.hidden && record.correction)
       .map((record) => [record.steps[0].id, record.correction!]));
-    const memories = seeds.map((seed) => clip(corrections.get(seed.cardId ?? '') ?? seed.text, 70));
-    const linked = growth.find((record) => !record.hidden && (record.steps.length > 1 || record.correction));
+    const memory = (seed: Seed) => clip(corrections.get(seed.cardId ?? '') ?? seed.text, 70);
+    const memories = seeds.map(memory);
+    const linked = growth.find((record) => relatedIds.has(record.steps[0].id) && !record.hidden && (record.steps.length > 1 || record.correction));
     const dated = (step: { ts?: string; text: string }) => `${step.ts ? formatLocal(step.ts, tz).slice(0, 10) + ' · ' : ''}${clip(step.text, 95)}`;
     for (const card of recent) memories.push(clip(corrections.get(card.id) ?? card.text, 60));
 
@@ -803,9 +863,12 @@ export class SelfAwarenessWorld implements World {
       focus: carry ? clip(carry, 50) : seeds[0] ? clip(corrections.get(seeds[0].cardId ?? '') ?? seeds[0].text, 50) : undefined,
       carry: Boolean(carry),
       carryAgo,
-      loops: loops?.length
-        ? loops.map((l) => ({ text: clip(l.text, 60), note: l.note, ago: humanSpan(l.ageMin * 60_000) }))
-        : undefined,
+      loops: loops?.length ? loops.map((loop) => ({
+        text: clip(loop.text, 60),
+        note: loop.note,
+        ago: humanSpan(loop.ageMin * 60_000),
+        memories: restored.get(loop.id)?.map(memory),
+      })) : undefined,
       selfView: selfView ? clip(selfView, 80) : undefined,
       persona: String(this.cfg().personaNote ?? '').trim() || undefined,
     };

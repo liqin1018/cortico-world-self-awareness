@@ -596,6 +596,131 @@ await (async () => {
   ok(line.continuedFrom === 'loop1' && remaining.length === 0, '旧话题：收尾后重启也不会重新捡起原来的线');
 }
 
+/* 续想情境：固定时间和模式，检查实际发出的消息与选线后落盘的引用。 */
+{
+  const { world, root } = makeWorld({ enabled: true, siteEnabled: false });
+  const core = join(root, 'memory-core');
+  const cards = join(core, 'cards.jsonl');
+  const turns = join(core, 'turns.jsonl');
+  const card = { id: 'aaaaaaaa1111', kind: 'fact', text: '他怕下雨' };
+  const other = { id: 'bbbbbbbb2222', kind: 'episode', text: '无关的电影票' };
+  const correction = '他喜欢听雨，只怕打雷';
+  const rain = { cursor: 12, text: '昨晚窗外下雨，我听了很久。' };
+  const walk = { cursor: 34, text: '明天去河边散步，我想自己去。' };
+  const write = (file: string, rows: unknown[]) => writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+  const state = world as unknown as {
+    pool: ThoughtPool; budget: BudgetState; tick(): Promise<void>;
+    growth(): { id: string; version: string }[];
+    editGrowth(id: string, version: string, text: string): number;
+  };
+  const realNow = Date.now;
+  const realRandom = Math.random;
+  const realFetch = globalThis.fetch;
+  const prompts: string[] = [];
+  let pick: number | undefined;
+  const tick = async (choice?: number) => {
+    pick = choice;
+    state.budget.nextDueAt = new Date(Date.now() - 1000).toISOString();
+    await state.tick();
+    return prompts.at(-1) ?? '';
+  };
+  const latest = () => new ThoughtPool(join(root, 'self-awareness')).recent(1)[0];
+  try {
+    Date.now = () => Date.parse('2026-11-17T00:00:00Z');
+    Math.random = () => 0;
+    globalThis.fetch = (async (_url, init) => {
+      prompts.push(JSON.parse(String(init?.body)).messages[1].content);
+      const content = JSON.stringify({ thought: '心里踏实了些', importance: 5, pick });
+      return Response.json({ choices: [{ message: { content } }] });
+    }) as typeof fetch;
+    await world.start(host() as never);
+    state.budget.lastReviewAttemptDay = '2026-11-17';
+    write(cards, [card]);
+    const record = state.growth()[0];
+    state.editGrowth(record.id, record.version, correction);
+    const first = await tick(0);
+    ok(first.includes(correction) && !first.includes(card.text), '独处选材：正常抽中的卡片应用成长档案更正');
+
+    const add = (text: string, seeds: string[], hours: number) => state.pool.add({
+      ts: new Date(Date.now() - hours * 3_600_000).toISOString(), mode: 'wonder', text, seeds, importance: 5, nextNote: '明早再想',
+    });
+    const older = add('要不要陪他走走', ['r:34'], 10);
+    const newer = add('那晚听见什么了', ['c:aaaaaaaa', 'r:12', 'c:bbbbbbbb'], 9);
+    write(cards, [card, other]);
+    write(turns, [rain, walk, ...Array.from({ length: 141 }, (_, cursor) => ({ cursor: cursor + 100, text: '路过' }))]);
+    const overnight = await tick(2);
+    const lineFor = (text: string) => overnight.split('\n').find((line) => line.includes(text) && /^\d+\./.test(line)) ?? '';
+    const rainLine = lineFor(newer.text);
+    const walkLine = lineFor(older.text);
+    ok(rainLine.includes(correction) && rainLine.includes(rain.text) && !overnight.includes(card.text) && !overnight.includes(other.text),
+      '续想情境：隔夜带回更正后的卡及早于最近 140 行的原话，最多两条');
+    ok(walkLine.includes(walk.text) && !walkLine.includes(rain.text) && !rainLine.includes(walk.text),
+      '续想情境：每条候选只带自己的依据');
+    ok(latest().continuedFrom === older.id && latest().seeds.join() === 'r:34', '续想情境：改选第二条只保存第二条的引用');
+
+    const again = await tick(1);
+    ok(again.includes(rain.text) && latest().continuedFrom === newer.id && latest().seeds.join() === 'c:aaaaaaaa,r:12',
+      '续想情境：另一条线仍能独立接续并按原顺序保存依据');
+    const lost = add('只记得有点遗憾', ['c:aaaaaaaa', 'r:12'], 9);
+    write(cards, [other]);
+    write(turns, []);
+    const missing = await tick();
+    ok(latest().continuedFrom === lost.id && !latest().seeds.length && missing.includes(lost.text)
+      && !missing.includes(other.text) && !missing.includes(rain.text) && !missing.includes(correction),
+      '续想情境：依据删除后仍能接续，不补无关卡片');
+
+    const invalid = add('记不太清了', ['c:aaaaaaaa', 'r:34'], 9);
+    write(cards, [{ ...card, status: 'retired' }, other]);
+    write(turns, [walk, { ...rain, cursor: walk.cursor }]);
+    const ambiguous = await tick(1);
+    ok(latest().continuedFrom === invalid.id && !latest().seeds.length && !ambiguous.includes(walk.text)
+      && !ambiguous.includes(rain.text) && !ambiguous.includes(card.text), '续想情境：退休卡和重复原文游标都跳过');
+    add('再想想那件事', ['c:aaaaaaaa'], 9);
+    write(cards, [card, { ...card, id: 'aaaaaaaa2222', text: '另一张同前缀卡' }]);
+    const conflict = await tick(1);
+    ok(!latest().seeds.length && !conflict.includes(correction) && !conflict.includes('另一张同前缀卡'),
+      '续想情境：卡片前八位冲突时不猜');
+
+    write(cards, [card, other]);
+    write(turns, [rain, walk]);
+    Math.random = () => 0.9;
+    const fresh = await tick(0);
+    ok(!latest().continuedFrom && !latest().seeds.length && !fresh.includes(correction) && !fresh.includes(other.text)
+      && !fresh.includes(walk.text) && !fresh.includes(rain.text), '独处选材：新话题没有新素材时也遵守 14 天去重');
+
+    Math.random = () => 0;
+    const short = state.pool.add({ ts: new Date(Date.now() - 60_000).toISOString(), mode: 'wonder',
+      text: '我喜欢这种声音', importance: 5, seeds: ['c:aaaaaaaa'] });
+    const direct = await tick();
+    ok(direct.includes(correction) && latest().continuedFrom === short.id && latest().seeds.join() === 'c:aaaaaaaa',
+      '续想情境：没留便签的短时接续也能恢复原卡及更正');
+    const original = add('听着雨声', ['r:12'], 10);
+    const separate = await tick(0);
+    ok(separate.includes(rain.text) && !latest().continuedFrom && !latest().seeds.length,
+      '续想情境：收到续想建议后另起话题，不继承旧线引用');
+    const middle = state.pool.add({ ts: new Date(Date.now() - 9 * 3_600_000).toISOString(), mode: 'reflect',
+      text: '还想再听一次', importance: 5, seeds: [], nextNote: '以后再想', continuedFrom: original.id, carryDepth: 1 });
+    Math.random = () => 0.9;
+    const chosen = await tick(1);
+    ok(chosen.includes(rain.text) && latest().continuedFrom === middle.id && latest().seeds.join() === 'r:12',
+      '续想情境：主动挑选没有直接引用的旧线，沿 continuedFrom 找回同一条原话');
+    ok(prompts.length === 10 && state.budget.count === 10, '续想情境：十轮各请求一次，按原预算记账');
+
+    Date.now = () => Date.parse('2026-12-02T00:00:00Z');
+    state.budget.lastReviewAttemptDay = '2026-12-02';
+    Math.random = () => 0;
+    write(cards, [card]);
+    write(turns, []);
+    const eligible = await tick(0);
+    ok(eligible.includes(correction) && latest().seeds.join() === 'c:aaaaaaaa', '独处选材：超过 14 天后原卡可重新成为新话题素材');
+  } finally {
+    globalThis.fetch = realFetch;
+    Math.random = realRandom;
+    Date.now = realNow;
+    await world.stop();
+  }
+}
+
 {
   const { world, root } = makeWorld({ enabled: true, siteEnabled: false });
   const now = Date.now();
