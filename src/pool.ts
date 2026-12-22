@@ -57,6 +57,7 @@ export interface ReviewEntry {
   text: string;
   sources: string[];
   next?: string;
+  change?: { beforeId: string; afterId: string; whyQuote?: string };
 }
 
 function ensureDir(dir: string): void {

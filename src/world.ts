@@ -501,7 +501,7 @@ export class SelfAwarenessWorld implements World {
     saveBudget(this.dataDir, this.budget);
     if (this.stopped) return true;
     const entries = res.ok && res.text ? parseReview(res.text, new Set(batch.map((thought) => thought.id)),
-      new Map(topics.map((topic) => [reviewTopicKey(topic.topic), new Set(topic.sources.map(({ id }) => id))]))) : null;
+      new Map(topics.map((topic) => [reviewTopicKey(topic.topic), new Set(topic.sources.map(({ id }) => id))])), this.pool.all()) : null;
     if (!entries) {
       this.lastError = `隔夜整理失败：${res.reason ?? '结果或来源不合格'}`;
       return true;

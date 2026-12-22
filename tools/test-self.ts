@@ -996,12 +996,14 @@ await (async () => {
     ok(requests.length === 2 && requests[1][1].content.includes('下次想想为什么记得这件事'),
       '隔夜整理：重启当天不再整理，下一轮收到续想，次数耗尽后停');
     const after = add('2026-11-17T10:00:00.000Z', '后来我又记得他说不喜欢晚上散步。');
-    reply = [{ topic: '散 步', text: '16 日记得说喜欢，17 日记得说不喜欢，我不确定。', sources: [before.id, after.id] }];
+    reply = [{ topic: '散 步', text: '16 日记得说喜欢，17 日记得说不喜欢，我不确定。', sources: [before.id, after.id],
+      change: { beforeId: before.id, afterId: after.id } }];
     await tick('2026-11-18T02:00:00Z');
     const topics = state().siteData().reviewTopics;
     ok(!ids(2).includes(before.id) && ids(2).includes(after.id) && topics.length === 1 && topics[0].entries.length === 2
       && topics[0].entries[0].sources.map(({ ts }) => ts).join() === [before.ts, after.ts].join(),
     '隔夜整理：旧材料不再当作新增，同话题续接，矛盾双方的来源与日期都保留');
+    ok(!state().pool.reflections().at(-1)?.review?.entries[0].change, '隔夜整理：回忆矛盾即使被标成转变也只保留并列笔记');
     const pending = add('2026-11-18T10:00:00.000Z', '下一批素材');
     reply = [{ topic: '散步', text: '伪造来源', sources: [pending.id, 'invented'] }];
     await tick('2026-11-19T02:00:00Z');
@@ -1022,6 +1024,45 @@ await (async () => {
     state().pool.remove(before.id, () => {});
     ok(state().siteData().reviewTopics.length === 0 && readFileSync(coreFile, 'utf8') === cardsBefore,
       '隔夜整理：删除想法后不再展示关联整理，不改记忆核心的卡');
+
+    const early = add('2026-11-22T13:00:00.000Z', '他加班时，我想多发几句陪陪他。');
+    const later = add('2026-11-23T10:00:00.000Z', '他加班时说消息太多会分心。我改主意了，等他忙完再聊。');
+    const change = { beforeId: early.id, afterId: later.id, whyQuote: '消息太多会分心' };
+    const entry = { topic: '加班', text: '我改为等他忙完再聊。', sources: [early.id, later.id], change };
+    reply = [entry];
+    await tick('2026-11-24T02:00:00Z');
+    const written = state().pool.reflections().at(-1)?.review;
+    ok(written?.through.id === later.id && JSON.stringify(written.entries[0].change) === JSON.stringify(change),
+      '隔夜整理：实际落盘只记前后 ID 和可核对的短引文，照常推进进度');
+    ok(requests.length === 8 && requests[7][0].content.includes('whyQuote') && state().budget.count === 1 && state().budget.tokens === 60,
+      '隔夜整理：转变复用一次原请求，按实际用量扣费');
+    const parse = (candidate: unknown, materials = [early, later], sources = entry.sources) =>
+      parseReview(JSON.stringify([{ ...entry, sources, change: candidate }]), new Set([later.id]),
+        new Map([['加班', new Set([early.id])]]), materials)?.[0];
+    for (const whyQuote of [undefined, '他发消息让我别打扰', '他加班时，我想多发几句']) {
+      const result = parse({ ...change, whyQuote });
+      ok(result?.change?.beforeId === early.id && result.change.afterId === later.id && !('whyQuote' in result.change),
+        `隔夜整理：无原因或原因不在后条原文时只留前后（${whyQuote ?? '未填'}）`);
+    }
+    const ordinary = (result: ReturnType<typeof parse>) => result?.text === entry.text && !result.change;
+    ok(ordinary(parse({ ...change, beforeId: later.id })) && ordinary(parse({ ...change, beforeId: 'unknown' }))
+      && ordinary(parse(change, [early, later], [later.id])), '隔夜整理：同一端、虚构或不在本条来源中的引用退回普通笔记');
+    ok(ordinary(parse(change, [early, later, later])) && ordinary(parse(change, [early, later], [...entry.sources, early.id])),
+      '隔夜整理：原始 ID 或引用重复时不认定转变');
+    ok(ordinary(parse(change, [early, { ...later, ts: early.ts }])) && ordinary(parse(change, [{ ...early, ts: '2026-11-25' }, later])),
+      '隔夜整理：时间相同或倒序时不认定转变');
+    ok(ordinary(parse(change, [early, { ...later, continuedFrom: early.id, text: '他加班了，我记得他很忙。' }]))
+      && ordinary(parse(change, [early, { ...later, text: '他加班时改主意了，我没改主意。' }])),
+      '隔夜整理：仅续想、主人改口或否认改观都不算');
+    ok(ordinary(parse(change, [early, { ...later, text: '他加班时，我改主意了吗？我不确定。' }])),
+      '隔夜整理：反问不能证明我改了主意');
+    ok(['我改了想法', '我改变了自己的看法'].every(statement =>
+      parse(change, [early, { ...later, text: `他加班时，${statement}，等他忙完再聊。` }])?.change?.afterId === later.id),
+      '隔夜整理：明确修正看法可以有不同说法');
+    ok(parseReview(JSON.stringify([entry]), new Set([later.id]), new Map([['散步', new Set([early.id])]]), [early, later]) === null,
+      '隔夜整理：混入其他话题的旧来源仍整批拒绝');
+    ok(!parseReview(JSON.stringify([entry]), new Set(entry.sources), new Map(),
+      [{ ...early, text: '我想陪他去散步。' }, later])?.[0].change, '隔夜整理：本批两条新想法跨话题也不能混引');
   } finally {
     Date.now = realNow;
     globalThis.fetch = realFetch;
