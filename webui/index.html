@@ -91,6 +91,8 @@ h1 { margin: 8px 0 5px; font-size: 30px; line-height: 1.2; font-weight: 500; let
 .filters { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 23px; }
 .filter { color: var(--muted); background: transparent; border: 1px solid var(--line); border-radius: 5px; padding: 5px 10px; cursor: pointer; font-size: 12px; transition: .18s ease; }
 .filter:hover, .filter.active { color: var(--cyan); border-color: rgba(102, 227, 211, .55); background: var(--cyan-soft); }
+.search { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 18px; color: var(--faint); font: 11px var(--mono); }
+.search input { flex: 1 1 160px; min-width: 0; padding: 6px 10px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; letter-spacing: 0; }
 .mode-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: -10px 0 22px; color: var(--faint); font-size: 11px; line-height: 1.7; }
 .mode-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .mode-legend i { width: 5px; height: 5px; border-radius: 50%; flex: none; }
@@ -294,6 +296,13 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
       <section class="growth" aria-labelledby="growthTitle">
         <div class="section-head"><h2 class="section-title" id="growthTitle">成长档案</h2></div>
         <p>从已有的记忆卡和隔夜整理回看变化。纠正和移除只影响成长档案，不改动来源。</p>
+        <div class="filters" id="growthFilters" role="group" aria-label="筛选成长档案分类">
+          <button class="filter active" type="button" data-growth-section="all" aria-pressed="true">全部</button>
+          <button class="filter" type="button" data-growth-section="fish" aria-pressed="false">关于鱼</button>
+          <button class="filter" type="button" data-growth-section="owner" aria-pressed="false">关于主人</button>
+          <button class="filter" type="button" data-growth-section="shared" aria-pressed="false">共同经历</button>
+        </div>
+        <label class="search" for="growthSearch">GROWTH SEARCH / 搜索档案<input id="growthSearch" type="search" placeholder="关键词" autocomplete="off"></label>
         <p id="growthStatus" role="status"></p>
         <div id="growthList"></div>
       </section>
@@ -306,6 +315,7 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
         <button class="filter" id="filter-doubt" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="doubt">琢磨</button>
         <button class="filter" id="filter-synthesize" role="tab" aria-selected="false" aria-controls="list" tabindex="-1" data-filter="synthesize">综合</button>
       </div>
+      <label class="search" for="thoughtSearch">STREAM SEARCH / 搜索思绪<input id="thoughtSearch" type="search" placeholder="关键词" autocomplete="off"></label>
       <div class="mode-legend">
         <span><i style="background:var(--cyan)"></i><b>回看</b>想起以前的事</span>
         <span><i style="background:var(--purple)"></i><b>走神</b>没缘由地飘走</span>
@@ -354,10 +364,15 @@ html[data-mode="light"] .note-line span { color: var(--purple); }
 const MODE_NAME = { reflect: '回看', wonder: '走神', plan: '打算', doubt: '琢磨', synthesize: '综合' };
 let allThoughts = [];
 let activeFilter = 'all';
+let thoughtQuery = '';
+let allGrowth = [];
+let growthSection = 'all';
+let growthQuery = '';
 let reviewStamp = '';
 let growthStamp = '';
 const growthList = document.getElementById('growthList');
 const growthStatus = document.getElementById('growthStatus');
+const GROWTH_EDIT_HINT = '正在编辑，筛选将在关闭编辑后生效';
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' }[c]));
@@ -391,11 +406,13 @@ function statusInfo(d) {
   return { kind: 'online', text: '自我意识运行中' };
 }
 function renderThoughts() {
-  const list = allThoughts.filter((t) => activeFilter === 'all' || t.mode === activeFilter);
+  const query = thoughtQuery.trim().toLowerCase();
+  const list = allThoughts.filter((t) => (activeFilter === 'all' || t.mode === activeFilter)
+    && (!query || String(t.text || '').toLowerCase().includes(query)));
   const count = document.getElementById('sectionCount');
   count.textContent = `${list.length} EVENT${list.length === 1 ? '' : 'S'}`;
   if (!list.length) {
-    document.getElementById('list').innerHTML = '<div class="empty">这个筛选下还没有思绪。</div>';
+    document.getElementById('list').innerHTML = `<div class="empty">${query ? '没有匹配的思绪。' : '这个筛选下还没有思绪。'}</div>`;
     return;
   }
   const groups = [];
@@ -437,12 +454,19 @@ function growthDate(iso) {
   return dateObj(iso)?.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) || '日期未记录';
 }
 function renderGrowth(records) {
-  const stamp = JSON.stringify(records);
-  if (growthStamp === stamp || growthList.querySelector('form:not([hidden])')) return;
+  const query = growthQuery.trim().toLowerCase();
+  const stamp = JSON.stringify(records) + growthSection + query;
+  if (growthStamp === stamp) return;
+  if (growthList.querySelector('form:not([hidden])')) return;
   growthStamp = stamp;
+  if (growthStatus.textContent === GROWTH_EDIT_HINT) growthStatus.textContent = '';
   const open = new Set([...growthList.querySelectorAll('details[open]')].map((item) => item.dataset.key));
-  growthList.innerHTML = Object.entries({ fish: '关于鱼', owner: '关于主人', shared: '共同经历' }).map(([section, title]) => {
-    const entries = records.filter((record) => record.section === section);
+  const filtered = Boolean(query) || growthSection !== 'all';
+  const matched = records.filter((record) => (growthSection === 'all' || record.section === growthSection)
+    && (!query || [record.title, record.correction, record.next, ...record.steps.map((step) => step.text)].join(' ').toLowerCase().includes(query)));
+  const html = Object.entries({ fish: '关于鱼', owner: '关于主人', shared: '共同经历' }).map(([section, title]) => {
+    const entries = matched.filter((record) => record.section === section);
+    if (!entries.length && filtered) return '';
     return `<details class="refl" data-key="${section}"${open.has(section) ? ' open' : ''}>
       <summary>${title} · ${entries.length} 条</summary>
       ${entries.length ? entries.map((record) => `<details class="refl" data-key="${esc(record.id)}" data-version="${esc(record.version)}"${open.has(record.id) ? ' open' : ''}>
@@ -461,6 +485,7 @@ function renderGrowth(records) {
       </details>`).join('') : '<p>还没有可追溯的记录。</p>'}
     </details>`;
   }).join('');
+  growthList.innerHTML = html || '<p>没有匹配。</p>';
 }
 
 async function writeGrowth(item, method, body) {
@@ -493,9 +518,11 @@ growthList.addEventListener('click', async (event) => {
     form.hidden = false;
     form.elements.correction.focus();
   } else if (button.dataset.growthAction === 'cancel') {
+    const key = item.dataset.key;
     form.reset();
     form.hidden = true;
-    item.querySelector('[data-growth-action="edit"]').focus();
+    applyGrowthFilter();
+    growthList.querySelector(`[data-version][data-key="${key}"] [data-growth-action="edit"]`)?.focus();
   } else if (confirm('从成长档案移除这条记录？原来的记忆卡或想法不会被删除。')) {
     button.disabled = true;
     try { await writeGrowth(item, 'DELETE'); }
@@ -543,7 +570,8 @@ function render(d) {
     ? (d.nextDueAt ? `RESTING / 她说先搁着，${next} 再看` : 'RESTING / 她说到这儿了')
     : note?.in ? `NEXT / ${note.in} MINUTES LATER` : (d.nextDueAt ? `NEXT / ${next}` : 'WAITING / 等待下一次安排');
   const refl = d.reflections || [];
-  renderGrowth(d.growth || []);
+  allGrowth = d.growth || [];
+  renderGrowth(allGrowth);
   renderReviews(d.reviewTopics || []);
   document.getElementById('reflWrap').hidden = !refl.length;
   document.getElementById('refl').innerHTML = refl.map((r) => `<div class="refl"><div class="meta"><span>${clock(r.ts)}</span><span>由 ${r.fromCount} 条想法收成</span></div><div class="text">${esc(r.text)}</div></div>`).join('');
@@ -553,7 +581,7 @@ async function load() {
   try { const rsp = await fetch('/api/data', { cache: 'no-store' }); render(await rsp.json()); }
   catch (e) { document.getElementById('sub').textContent = 'SELF-AWARENESS / UNAVAILABLE'; document.getElementById('liveText').textContent = '读不到时间线服务'; document.getElementById('liveDot').className = 'live-dot error'; }
 }
-const filterButtons = [...document.querySelectorAll('.filter')];
+const filterButtons = [...document.querySelectorAll('#filters .filter')];
 function selectFilter(button) {
   activeFilter = button.dataset.filter;
   filterButtons.forEach((b) => {
@@ -577,6 +605,20 @@ filterButtons.forEach((button, index) => {
     selectFilter(filterButtons[nextIndex]);
   });
 });
+const thoughtSearch = document.getElementById('thoughtSearch');
+thoughtSearch.addEventListener('input', () => { thoughtQuery = thoughtSearch.value; renderThoughts(); });
+const growthSearch = document.getElementById('growthSearch');
+const growthFilterButtons = [...document.querySelectorAll('#growthFilters .filter')];
+function applyGrowthFilter() {
+  if (growthList.querySelector('form:not([hidden])')) { growthStatus.textContent = GROWTH_EDIT_HINT; return; }
+  renderGrowth(allGrowth);
+}
+growthSearch.addEventListener('input', () => { growthQuery = growthSearch.value; applyGrowthFilter(); });
+growthFilterButtons.forEach((button) => button.addEventListener('click', () => {
+  growthSection = button.dataset.growthSection;
+  growthFilterButtons.forEach((b) => { b.classList.toggle('active', b === button); b.setAttribute('aria-pressed', String(b === button)); });
+  applyGrowthFilter();
+}));
 const probeButton = document.getElementById('probe');
 const probeMsg = document.getElementById('probeMsg');
 probeButton.addEventListener('click', async () => {
