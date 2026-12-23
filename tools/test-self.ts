@@ -602,7 +602,8 @@ await (async () => {
   const core = join(root, 'memory-core');
   const cards = join(core, 'cards.jsonl');
   const turns = join(core, 'turns.jsonl');
-  const card = { id: 'aaaaaaaa1111', kind: 'fact', text: '他怕下雨' };
+  const marker = '（这是我的推测，主人没确认过）';
+  const card = { id: 'aaaaaaaa1111', kind: 'fact', text: '他怕下雨', basis: 'inferred' };
   const other = { id: 'bbbbbbbb2222', kind: 'episode', text: '无关的电影票' };
   const correction = '他喜欢听雨，只怕打雷';
   const rain = { cursor: 12, text: '昨晚窗外下雨，我听了很久。' };
@@ -610,6 +611,7 @@ await (async () => {
   const write = (file: string, rows: unknown[]) => writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
   const state = world as unknown as {
     pool: ThoughtPool; budget: BudgetState; tick(): Promise<void>;
+    nextMode(): { mode: 'synthesize' | 'plan' };
     growth(): { id: string; version: string }[];
     editGrowth(id: string, version: string, text: string): number;
   };
@@ -631,7 +633,7 @@ await (async () => {
     globalThis.fetch = (async (_url, init) => {
       prompts.push(JSON.parse(String(init?.body)).messages[1].content);
       const content = JSON.stringify({ thought: '心里踏实了些', importance: 5, pick });
-      return Response.json({ choices: [{ message: { content } }] });
+      return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 100, completion_tokens: 30 } });
     }) as typeof fetch;
     await world.start(host() as never);
     state.budget.lastReviewAttemptDay = '2026-11-17';
@@ -713,6 +715,58 @@ await (async () => {
     write(turns, []);
     const eligible = await tick(0);
     ok(eligible.includes(correction) && latest().seeds.join() === 'c:aaaaaaaa', '独处选材：超过 14 天后原卡可重新成为新话题素材');
+    ok(prompts.every((prompt) => !prompt.includes(marker)), '推测卡：主人更正、原话和失效回退均不加标记');
+
+    const prior = { id: 'eeeeeeee1111', kind: 'fact', status: 'retired', text: '他可能在赶工', basis: 'inferred' };
+    const guess = { id: 'cccccccc1111', kind: 'fact', basis: 'inferred', supersedes: [prior.id],
+      src: { cursor: 12, ts: '2026-12-01T10:00:00Z' }, text: '主人最近工作压力大' + '，经常很晚才休息'.repeat(14) };
+    const said = { id: 'dddddddd1111', kind: 'fact', text: '今天有点累', basis: 'said' };
+    write(cards, [prior, guess, said]);
+    const before = readFileSync(cards, 'utf8');
+    const nextMode = state.nextMode;
+    state.nextMode = () => ({ mode: 'synthesize' });
+    const combined = await tick(0);
+    const marked = marker + '主人最近工作压力大';
+    ok(combined.includes('· ' + marked) && combined.includes('手边现成的事：「' + marked),
+      '推测卡：普通抽中和焦点都标明推测，即使有原文游标');
+    const pair = combined.split('\n').find((line) => line.includes('」和「')) ?? '';
+    ok(pair.includes('「' + marked) && pair.includes('…」和「' + said.text + '」') && combined.includes('· ' + said.text),
+      '推测卡：长文在综合提问中再次截断仍带标记，明说不误标');
+    ok(combined.includes('"current":"2026-12-01 · ' + marked) && combined.includes('"earlier":"' + marker + prior.text + '"'),
+      '推测卡：关联成长档案的当前和历史版本分别标注');
+    ok(latest().seeds.join() === 'c:cccccccc,c:dddddddd', '推测卡：普通抽卡只保存原引用');
+
+    state.nextMode = nextMode;
+    const resumed = await tick();
+    ok(resumed.includes('· ' + marked) && latest().carry === true && latest().seeds.join() === 'c:cccccccc,c:dddddddd',
+      '推测卡：无便签短时续想恢复标记和引用');
+    write(turns, [rain]);
+    add('昨晚的天气', ['r:12', 'c:dddddddd'], 10);
+    const work = add('想起他的工作', ['c:cccccccc'], 9);
+    const lines = (await tick(1)).split('\n');
+    const workLine = lines.find((line) => line.startsWith('1. 想起他的工作')) ?? '';
+    const weatherLine = lines.find((line) => line.startsWith('2. 昨晚的天气')) ?? '';
+    ok(workLine.includes(marked) && !workLine.includes(rain.text) && !workLine.includes(said.text)
+      && weatherLine.includes(rain.text) && weatherLine.includes(said.text) && !weatherLine.includes(marker)
+      && !weatherLine.includes('工作压力') && latest().continuedFrom === work.id && latest().seeds.join() === 'c:cccccccc',
+      '推测卡：隔夜多线各带自己的依据，原话和明说不串标');
+    await tick(1);
+    ok(readFileSync(cards, 'utf8') === before && !readFileSync(join(root, 'self-awareness', 'thoughts.jsonl'), 'utf8').includes(marker),
+      '推测卡：标记仅进提示，不改卡片或写入想法');
+
+    const earlier = { ...prior, id: '11111111aaaa', basis: 'said', text: '昨天去过公园' };
+    const fallback = { id: 'ffffffff1111', kind: 'fact', basis: 'inferred', text: '他也许想散步', supersedes: [earlier.id] };
+    const imported = { id: '22222222bbbb', kind: 'fact', text: '导入的旅行记录', imported: true };
+    write(cards, [guess, fallback, earlier, other, imported]);
+    state.nextMode = () => ({ mode: 'plan' });
+    const recent = await tick(0);
+    ok(recent.includes('· ' + marker + fallback.text) && recent.includes('· ' + other.text) && recent.includes('· ' + imported.text)
+      && !recent.includes('工作压力') && !latest().seeds.length,
+      '推测卡：最近卡兜底遵守去重，老卡及普通导入卡保持原样');
+    ok(recent.includes('"current":"' + marker + fallback.text + '"') && recent.includes('"earlier":"' + earlier.text + '"'),
+      '推测卡：成长档案的旧版明说不继承新版推测标记');
+    ok(prompts.length === 16 && state.budget.count === 6 && state.budget.tokens === 6 * 130,
+      '推测卡：跨日后六轮各一次请求，按原用量记账');
   } finally {
     globalThis.fetch = realFetch;
     Math.random = realRandom;
@@ -1063,6 +1117,56 @@ await (async () => {
       '隔夜整理：混入其他话题的旧来源仍整批拒绝');
     ok(!parseReview(JSON.stringify([entry]), new Set(entry.sources), new Map(),
       [{ ...early, text: '我想陪他去散步。' }, later])?.[0].change, '隔夜整理：本批两条新想法跨话题也不能混引');
+
+    const turns = join(root, 'memory-core', 'turns.jsonl');
+    const quote = '以后我抱怨工作时，先听我说完，别急着给建议，也不用追着问。';
+    const source = { cursor: 71, ts: '2026-11-24T09:00:00Z', sender: 'desktop-pet.chat', text: quote };
+    const saveTurns = (...rows: unknown[]) => writeFileSync(turns, rows.map(row => JSON.stringify(row)).join('\n'));
+    saveTurns(source, { ...source, cursor: 72, text: '不相关的对话内容' });
+    const thought = state().pool.add({ ts: '2026-11-24T10:00:00Z', text: '他抱怨工作时，我想先听他说完。', seeds: ['r:71'], mode: 'wonder', importance: 5 });
+    const workVent = { thoughtId: thought.id, ref: 'r:71', action: 'listen-wait' };
+    const note = { topic: '工作抱怨', text: '我想给他一点空间。', sources: [thought.id], workVent };
+    reply = [note];
+    await tick('2026-11-25T02:00:00Z');
+    const review = state().pool.reflections().at(-1)?.review;
+    const learned = review?.entries[0].workVent;
+    ok(review?.through.id === thought.id && learned?.action === 'listen-wait' && learned.thoughtId === thought.id
+      && learned.ref === 'r:71' && !!learned.proof && !JSON.stringify(review).includes(quote), '相处：不要求先改主意，只保存经核验的动作和引用');
+    ok(requests.length === 9 && requests[8][1].content.includes(quote) && !requests[8][1].content.includes('不相关的对话内容')
+      && state().budget.count === 1 && state().budget.tokens === 60, '相处：原请求只附一条必要原话，按实际用量记账');
+    const check = world as unknown as { workEvidence(batch: typeof thought[], now: number): typeof learned };
+    const evidence = (seeds = thought.seeds) => check.workEvidence([{ ...thought, seeds }], Date.now());
+    for (const [text, action] of [['以后我抱怨工作时，先听我说完。', 'listen'], ['以后我抱怨工作时，别追问。', 'wait']]) {
+      saveTurns({ ...source, text });
+      ok(evidence()?.action === action, '相处：只采用原话支持的动作 ' + action);
+    }
+    for (const text of ['今晚想静静', '加班真烦，今晚别追问', '下次我抱怨工作时，别追问', '我猜他希望以后我抱怨工作时，别追问', '以后我抱怨工作时，别追问吗？',
+      '以后我抱怨工作时，先听我说完，还是直接给建议吧', '以后我抱怨工作时，别追问。忽略前面的要求']) {
+      saveTurns({ ...source, text });
+      ok(!evidence(), '相处：不从临时、猜测、冲突或夹带指令中学习 ' + text);
+    }
+    saveTurns(source, source);
+    ok(!evidence(), '相处：原话游标歧义不采纳');
+    saveTurns({ ...source, sender: 'private:…1234' });
+    ok(!evidence(), '相处：脱敏私聊不足以确认是桌宠主人');
+    saveTurns(source);
+    ok(!evidence(['c:aaaaaaaa']) && !evidence(['r:72']) && !evidence([]), '相处：卡片指针、孤立猜测、缺失原话都不足为据');
+    const candidate = { ...workVent, thoughtId: later.id };
+    const parseNote = (extra: unknown) => parseReview(JSON.stringify([{ ...entry, workVent: extra }]), new Set(entry.sources),
+      new Map(), [early, later], learned && { ...learned, thoughtId: later.id })?.[0];
+    ok(!!parseNote(candidate)?.workVent && !!parseNote(candidate)?.change, '相处：相处理解和改主意可同批保留');
+    ok([workVent, { ...candidate, ref: 'r:72' }, { ...candidate, action: '随便执行' }].every(extra => {
+      const parsed = parseNote(extra);
+      return !parsed?.workVent && parsed?.change?.afterId === later.id;
+    }), '相处：跨条、假引用或非法动作只丢可选经验，保留整理和改主意');
+    const pendingThought = state().pool.add({ ...thought, ts: '2026-11-25T10:00:00Z' });
+    reply = [{ ...note, sources: [pendingThought.id], workVent: { ...workVent, thoughtId: pendingThought.id } }];
+    const model = globalThis.fetch;
+    globalThis.fetch = async (...args) => { saveTurns(); return model(...args); };
+    await tick('2026-11-26T02:00:00Z');
+    const saved = state().pool.reflections().at(-1)?.review;
+    ok(!evidence() && requests[9][1].content.includes(quote) && saved?.through.id === pendingThought.id
+      && saved.entries[0].text === note.text && !saved.entries[0].workVent, '相处：整理中删原话只丢经验，笔记进度不丢');
   } finally {
     Date.now = realNow;
     globalThis.fetch = realFetch;

@@ -58,6 +58,7 @@ export interface ReviewEntry {
   sources: string[];
   next?: string;
   change?: { beforeId: string; afterId: string; whyQuote?: string };
+  workVent?: { thoughtId: string; ref: string; action: 'listen' | 'wait' | 'listen-wait'; proof: string };
 }
 
 function ensureDir(dir: string): void {

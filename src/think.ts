@@ -460,7 +460,9 @@ export async function thinkOnce(
 export function buildReviewMessages(
   recent: { id: string; date: string; text: string }[],
   topics: { topic: string; text: string; sources: typeof recent }[],
+  evidence?: NonNullable<ReviewEntry['workVent']> & { quote: string },
 ): { role: string; content: string }[] {
+  const candidate = evidence && { thoughtId: evidence.thoughtId, ref: evidence.ref, action: evidence.action };
   return [
     {
       role: 'system',
@@ -470,10 +472,11 @@ export function buildReviewMessages(
         '同一主题沿用已整理的话题名。新旧说法冲突时，并列日期和两种说法并引用双方，不替它们下结论。不要把回想或推测写成事实。',
         '仅当后条明确写出我改了想法，才加 "change":{"beforeId":"前条ID","afterId":"后条ID","whyQuote":"后条中的原因原文"}。两条须同话题、在本条 sources 内，后条为新增。原因限逐字摘录40字，没有就省略。矛盾、续想或主人改口都不算。',
         '每条 sources 只能填材料给出的想法 ID，至少一条来自新增材料。整批最多留一个确实想接着想的 next；不是待办。',
+        ...(candidate ? ['只有想法确实在回看这次工作抱怨、与主人原话一致且无冲突时，才在对应条目加 workVent，照抄候选的三个字段，thoughtId 必须在 sources 内。listen 是先听，wait 是不追问，listen-wait 是两者。整批至多一条，可省略，与 change 无关。'] : []),
         '只返回 JSON 数组，格式：[{"topic":"简短话题","text":"第一人称整理笔记","sources":["想法ID"],"next":"可省略的续想"}]。',
       ].join('\n'),
     },
-    { role: 'user', content: JSON.stringify({ 旧话题: topics, 新增想法: recent }) },
+    { role: 'user', content: JSON.stringify({ 旧话题: topics, 新增想法: recent, 候选: candidate, 主人原话: evidence?.quote }) },
   ];
 }
 
@@ -503,7 +506,8 @@ function reviewChange(
   return { beforeId, afterId, ...(quote && quote.length <= 40 && after.text.includes(quote) ? { whyQuote: quote } : {}) };
 }
 
-export function parseReview(raw: string, fresh: Set<string>, topics: Map<string, Set<string>>, thoughts: readonly ReviewSource[] = []): ReviewEntry[] | null {
+export function parseReview(raw: string, fresh: Set<string>, topics: Map<string, Set<string>>, thoughts: readonly ReviewSource[] = [],
+  evidence?: ReviewEntry['workVent']): ReviewEntry[] | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
@@ -526,7 +530,14 @@ export function parseReview(raw: string, fresh: Set<string>, topics: Map<string,
       || !sources.every((id): id is string => typeof id === 'string' && (fresh.has(id) || Boolean(prior?.has(id))))) return null;
     const next = clip(item.next ?? '', 90);
     const change = sources.length === item.sources.length ? reviewChange(item.change, sources, key, fresh, thoughts) : undefined;
-    entries.push({ topic, text: clip(item.text, 220), sources, ...(next ? { next } : {}), ...(change ? { change } : {}) });
+    const entry: ReviewEntry = { topic, text: clip(item.text, 220), sources, ...(next ? { next } : {}), ...(change ? { change } : {}) };
+    if (evidence && item.workVent?.thoughtId === evidence.thoughtId && item.workVent.ref === evidence.ref
+      && item.workVent.action === evidence.action && fresh.has(evidence.thoughtId) && sources.includes(evidence.thoughtId)
+      && sources.length === item.sources.length && /工作|加班|上班|改需求/.test(key) && !entries.some(other => other.workVent)) {
+      const { thoughtId, ref, action, proof } = evidence;
+      entry.workVent = { thoughtId, ref, action, proof };
+    }
+    entries.push(entry);
   }
   return entries;
 }

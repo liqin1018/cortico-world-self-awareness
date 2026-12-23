@@ -33,6 +33,7 @@ import {
   rollDay,
   saveBudget,
   type BudgetState,
+  type ReviewEntry,
   type Thought,
   type ThoughtMode,
 } from './pool.ts';
@@ -76,11 +77,16 @@ interface Seed {
   ref: string;
   text: string;
   from: 'card' | 'raw';
+  sender?: string;
+  speaker?: string;
+  ts?: string;
+  basis?: CardLite['basis'];
   keepCardId?: string;
   cardId?: string;
 }
 
 interface CardLite extends GrowthCard {
+  basis?: 'said' | 'inferred';
   weight?: number;
   coldAt?: string;
   keepLongTerm?: boolean;
@@ -352,7 +358,7 @@ export class SelfAwarenessWorld implements World {
       loops,
       restored,
     );
-    const review = !firstUnread ? this.growth(false).find((record) => record.next && !record.hidden
+    const review = !firstUnread ? this.growth([]).find((record) => record.next && !record.hidden
       && (record.steps[0].ts ?? '') > (this.budget.growthNoteThrough ?? '')
       && record.reviewId !== this.budget.lastReviewNoteId) : undefined;
     if (review) {
@@ -455,6 +461,32 @@ export class SelfAwarenessWorld implements World {
     }
   }
 
+  private workEvidence(batch: Thought[], now: number) {
+    const refs = new Set(batch.flatMap(thought => Array.isArray(thought.seeds) ? thought.seeds : [])
+      .filter(ref => /^r:\d+$/.test(ref)));
+    if (!refs.size) return;
+    const raws = this.rawSeeds(now, refs);
+    for (const raw of raws.sort((left, right) => Date.parse(right.ts ?? '') - Date.parse(left.ts ?? ''))) {
+      const at = Date.parse(raw.ts ?? '');
+      if (raw.sender !== 'desktop-pet.chat' || !(at <= now && now - at < SEED_REUSE_MS)
+        || raws.filter(other => other.ref === raw.ref).length !== 1 || raw.text.length > 80) continue;
+      const request = /^(?:以后|今后)我?(?:跟你|向你)?(?:抱怨|吐槽)(?:工作|加班|上班)(?:的事)?(?:时|的时候)?[，,：:]?(.+)$/
+        .exec(raw.text.replace(/\s+/g, '').replace(/[。！!]$/, ''))?.[1];
+      if (!request) continue;
+      const listen = /^(?:请|你)?先听我(?:说|讲)(?:完)?(?:[，,]?(?:别|不要|不用)(?:急着|马上|直接)给(?:我)?建议)?/.exec(request)?.[0];
+      const rest = request.slice(listen?.length ?? 0);
+      const wait = /^[，,]?(?:也)?(?:别|不要|不用)(?:再|一直)?(?:追着问|追问)(?:我)?$/.test(rest);
+      if (!wait && (!listen || rest)) return;
+      const action: NonNullable<ReviewEntry['workVent']>['action'] = wait ? (listen ? 'listen-wait' : 'wait') : 'listen';
+      const thought = batch.findLast(item => Array.isArray(item.seeds) && item.seeds.includes(raw.ref)
+        && /工作|加班|上班|改需求/.test(item.text.slice(0, 140)) && Date.parse(item.ts) >= at);
+      if (!thought || !(Date.parse(thought.ts) <= now) || this.pool.all().filter(item => item.id === thought.id).length !== 1) return;
+      const proof = createHash('sha256').update(JSON.stringify([thought.id, thought.ts, thought.text,
+        raw.ref, raw.ts, raw.sender, raw.speaker, raw.text, action])).digest('hex');
+      return { thoughtId: thought.id, ref: raw.ref, action, proof, quote: raw.text };
+    }
+  }
+
   private async reviewOvernight(
     now: number,
     endpoint: { baseUrl: string; model: string },
@@ -475,11 +507,12 @@ export class SelfAwarenessWorld implements World {
 
     const byId = new Map(thoughts.map((thought) => [thought.id, thought]));
     const material = (thought: Thought) => ({ id: thought.id, date: formatLocal(thought.ts, this.tz()).slice(0, 16), text: clip(thought.text, 140) });
-    const excluded = new Set(this.growth(false).filter((record) => record.hidden || record.correction).map((record) => record.reviewTopic));
+    const excluded = new Set(this.growth([]).filter((record) => record.hidden || record.correction).map((record) => record.reviewTopic));
     const topics = this.pool.reviewTopics(reflections).filter(({ topic }) => !excluded.has(reviewTopicKey(topic))).slice(0, 8).map(({ topic, entries }) => {
       const latest = entries[entries.length - 1];
       return { topic, text: latest.text, sources: latest.sources.map((id) => material(byId.get(id)!)) };
     });
+    const evidence = this.workEvidence(batch, now);
     this.budget.lastReviewAttemptDay = this.budget.day;
     this.budget.count += 1;
     this.budget.nextDueAt = new Date(now + Math.max(1, Number(cfg.minGapMin) || 25) * 60_000).toISOString();
@@ -494,19 +527,29 @@ export class SelfAwarenessWorld implements World {
         temperature: 0.7,
         onUsage: (usage) => this.reportUsage(usage, endpoint.model),
       },
-      buildReviewMessages(batch.map(material), topics),
+      buildReviewMessages(batch.map(material), topics, evidence),
       false,
     );
     this.budget.tokens += (res.promptTokens ?? 0) + (res.outputTokens ?? 0);
     saveBudget(this.dataDir, this.budget);
     if (this.stopped) return true;
     const entries = res.ok && res.text ? parseReview(res.text, new Set(batch.map((thought) => thought.id)),
-      new Map(topics.map((topic) => [reviewTopicKey(topic.topic), new Set(topic.sources.map(({ id }) => id))])), this.pool.all()) : null;
+      new Map(topics.map((topic) => [reviewTopicKey(topic.topic), new Set(topic.sources.map(({ id }) => id))])), this.pool.all(),
+      evidence && this.workEvidence(batch, now)?.proof === evidence.proof ? evidence : undefined) : null;
     if (!entries) {
       this.lastError = `隔夜整理失败：${res.reason ?? '结果或来源不合格'}`;
       return true;
     }
     const available = new Set(this.pool.all().map((thought) => thought.id));
+    const learned = entries.find(entry => entry.workVent);
+    if (learned) {
+      const topicId = createHash('sha256').update(JSON.stringify(['topic', reviewTopicKey(learned.topic)])).digest('hex');
+      try {
+        if (readGrowthEdits(this.dataDir).some(edit => edit.id === topicId)) delete learned.workVent;
+      } catch {
+        delete learned.workVent;
+      }
+    }
     const last = batch[batch.length - 1];
     this.pool.addReview(new Date(now).toISOString(), batch.length, {
       through: { id: last.id, ts: last.ts }, entries: entries.filter((entry) => entry.sources.every((id) => available.has(id))),
@@ -654,8 +697,8 @@ export class SelfAwarenessWorld implements World {
     return out;
   }
 
-  private growth(withCards = true) {
-    return growthRecords(withCards ? this.cards(true) : [], this.pool, readGrowthEdits(this.dataDir));
+  private growth(cards = this.cards(true)) {
+    return growthRecords(cards, this.pool, readGrowthEdits(this.dataDir));
   }
 
   private editGrowth(id: string, version: string, text: string | null): number {
@@ -698,6 +741,7 @@ export class SelfAwarenessWorld implements World {
           ref: `c:${c.id.slice(0, 8)}`,
           text: c.text,
           from: 'card' as const,
+          basis: c.basis,
           cardId: c.id,
           keepCardId: suggestKeep && c.kind === 'episode' && c.keepLongTerm !== true && /^[\w-]{1,60}$/.test(c.id) ? c.id : undefined,
           score: ((Number(c.weight) || 0.5) * 0.5 + fresh * 0.5) * bias + Math.random() * 0.3,
@@ -713,9 +757,9 @@ export class SelfAwarenessWorld implements World {
       const top = rank(raws)[0];
       picked.push({ ref: top.ref, text: top.text, from: 'raw' });
     }
-    for (const { ref, text, from, keepCardId, cardId } of rank(cards)) {
+    for (const { ref, text, from, basis, keepCardId, cardId } of rank(cards)) {
       if (picked.length >= want) break;
-      picked.push({ ref, text, from, keepCardId, cardId });
+      picked.push({ ref, text, from, basis, keepCardId, cardId });
     }
     // 卡片不够就用原文补
     for (const r of rank(raws)) {
@@ -755,7 +799,7 @@ export class SelfAwarenessWorld implements World {
         if (ref.startsWith('c:')) {
           const hits = cards.filter((card) => `c:${card.id.slice(0, 8)}` === ref);
           if (hits.length !== 1 || hits[0].status === 'retired') continue;
-          seeds.push({ ref, text: hits[0].text, from: 'card', cardId: hits[0].id });
+          seeds.push({ ref, text: hits[0].text, from: 'card', basis: hits[0].basis, cardId: hits[0].id });
         } else {
           const hits = raws.filter((raw) => raw.ref === ref);
           if (hits.length === 1) seeds.push(hits[0]);
@@ -783,7 +827,7 @@ export class SelfAwarenessWorld implements World {
     const junk = /^(选了|点了|返回|打开|关闭|确认|取消|好的|嗯|哦|在吗)/;
     const out: Seed[] = [];
     for (let i = lines.length - 1; i >= 0 && (restore || out.length < 14); i -= 1) {
-      let e: { cursor?: number; ts?: string; text?: string; sender?: string };
+      let e: { cursor?: number; ts?: string; text?: string; sender?: string; speaker?: string };
       try {
         e = JSON.parse(lines[i]) as typeof e;
       } catch {
@@ -794,7 +838,7 @@ export class SelfAwarenessWorld implements World {
         // 行号会随删除或归档变化，只有真实游标可以用来找回原话。
         const ref = `r:${e.cursor}`;
         if (restore.has(ref) && Number.isSafeInteger(e.cursor) && typeof e.text === 'string' && e.text.trim()) {
-          out.push({ ref, text: e.text, from: 'raw' });
+          out.push({ ref, text: e.text, from: 'raw', ts: e.ts, sender: e.sender, speaker: e.speaker });
         }
         continue;
       }
@@ -839,14 +883,23 @@ export class SelfAwarenessWorld implements World {
       .sort((left, right) => (Date.parse(right.createdAt ?? '') || 0) - (Date.parse(left.createdAt ?? '') || 0)).slice(0, 3);
     const relatedIds = new Set([...recent.map(({ id }) => id), ...seeds.flatMap((seed) => seed.cardId ? [seed.cardId] : [])]);
     const hasRestoredCards = [...restored.values()].some((group) => group.some((seed) => seed.cardId));
-    const growth = relatedIds.size || hasRestoredCards ? this.growth() : [];
+    const cards = relatedIds.size || hasRestoredCards ? this.cards(true) : [];
+    const growth = cards.length ? this.growth(cards) : [];
     const corrections = new Map(growth.filter((record) => !record.hidden && record.correction)
       .map((record) => [record.steps[0].id, record.correction!]));
-    const memory = (seed: Seed) => clip(corrections.get(seed.cardId ?? '') ?? seed.text, 70);
+    const describe = (text: string, limit: number, basis?: CardLite['basis'], id?: string) => {
+      const correction = id && corrections.get(id);
+      if (correction) return clip(correction, limit);
+      return (basis === 'inferred' ? '（这是我的推测，主人没确认过）' : '') + clip(text, limit);
+    };
+    const memory = (seed: Seed) => describe(seed.text, 70, seed.basis, seed.cardId);
     const memories = seeds.map(memory);
     const linked = growth.find((record) => relatedIds.has(record.steps[0].id) && !record.hidden && (record.steps.length > 1 || record.correction));
-    const dated = (step: { ts?: string; text: string }) => `${step.ts ? formatLocal(step.ts, tz).slice(0, 10) + ' · ' : ''}${clip(step.text, 95)}`;
-    for (const card of recent) memories.push(clip(corrections.get(card.id) ?? card.text, 60));
+    const dated = (step: { id: string; ts?: string; text: string }) => {
+      const date = step.ts ? formatLocal(step.ts, tz).slice(0, 10) + ' · ' : '';
+      return date + describe(step.text, 95, cards.find((card) => card.id === step.id)?.basis);
+    };
+    for (const card of recent) memories.push(describe(card.text, 60, card.basis, card.id));
 
     const selfView = this.pool.reflections().findLast((reflection) => !reflection.review)?.text;
     const keepCandidates = seeds.flatMap((seed, index) => seed.keepCardId && !corrections.has(seed.keepCardId) ? [index + 1] : []);
@@ -860,7 +913,7 @@ export class SelfAwarenessWorld implements World {
       ...(keepCandidates.length ? { keepCandidates } : {}),
       recent: this.pool.recent(3).map((t) => clip(t.text, 60)),
       lastNote,
-      focus: carry ? clip(carry, 50) : seeds[0] ? clip(corrections.get(seeds[0].cardId ?? '') ?? seeds[0].text, 50) : undefined,
+      focus: carry ? clip(carry, 50) : seeds[0] ? describe(seeds[0].text, 50, seeds[0].basis, seeds[0].cardId) : undefined,
       carry: Boolean(carry),
       carryAgo,
       loops: loops?.length ? loops.map((loop) => ({
